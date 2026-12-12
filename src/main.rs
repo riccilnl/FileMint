@@ -40,6 +40,7 @@ struct AppState {
     transfers: Arc<transfers::Transfers>,
     origin: Option<String>,
     proxy_peer: Option<std::net::IpAddr>,
+    lan: Option<LanBind>,
     update: Arc<update::Updater>,
     shutdown: tokio::sync::watch::Sender<bool>,
     upgrading: Arc<std::sync::atomic::AtomicBool>,
@@ -850,6 +851,42 @@ async fn js() -> impl IntoResponse {
         include_str!("../web/app.js"),
     )
 }
+#[derive(Clone, Copy)]
+struct LanBind {
+    address: std::net::Ipv4Addr,
+    prefix: u32,
+    port: u16,
+}
+impl LanBind {
+    fn parse(value: &str, port: u16) -> Result<Self, io::Error> {
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected private IPv4 address/prefix",
+            )
+        };
+        let (addr, prefix) = value.trim().split_once('/').ok_or_else(invalid)?;
+        let address: std::net::Ipv4Addr = addr.parse().map_err(|_| invalid())?;
+        let prefix: u32 = prefix.parse().map_err(|_| invalid())?;
+        if !address.is_private() || !(16..=32).contains(&prefix) {
+            return Err(invalid());
+        }
+        Ok(Self {
+            address,
+            prefix,
+            port,
+        })
+    }
+    fn allows(self, host: &str, peer: Option<std::net::IpAddr>) -> bool {
+        let Some(std::net::IpAddr::V4(peer)) = peer else {
+            return false;
+        };
+        let expected = SocketAddr::from((self.address, self.port));
+        let mask = u32::MAX << (32 - self.prefix);
+        host.parse::<SocketAddr>().ok() == Some(expected)
+            && (u32::from(peer) & mask) == (u32::from(self.address) & mask)
+    }
+}
 async fn local_only(
     State(state): State<AppState>,
     req: axum::extract::Request,
@@ -873,6 +910,7 @@ async fn local_only(
         .extensions()
         .get::<axum::extract::ConnectInfo<SocketAddr>>()
         .map(|v| v.0.ip());
+    let lan = state.lan.is_some_and(|cfg| cfg.allows(host, peer));
     if secure
         && state
             .proxy_peer
@@ -888,7 +926,7 @@ async fn local_only(
     {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    if (!local && !secure)
+    if (!local && !secure && !lan)
         || req
             .headers()
             .get("sec-fetch-site")
@@ -1103,11 +1141,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if proxy.is_some() && (origin.is_none() || proxy_peer.is_none()) {
         return Err("proxy requires exact HTTPS origin and peer".into());
     }
+    let lan = match std::fs::read_to_string(config.join("lan-bind.txt")) {
+        Ok(v) => Some(LanBind::parse(&v, port)?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    if proxy.is_some() && lan.is_some() {
+        return Err("configure either direct LAN or HTTPS proxy listener".into());
+    }
     let (shutdown, _) = tokio::sync::watch::channel(false);
     let upgrading = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let state = AppState {
         origin,
         proxy_peer,
+        lan,
         update: Arc::new(update::Updater::new(base, config)),
         shutdown: shutdown.clone(),
         upgrading: upgrading.clone(),
@@ -1128,7 +1175,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let app = router(state);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
-    let extra = if let Some(ip) = proxy {
+    let extra = if let Some(ip) = proxy.or(lan.map(|cfg| std::net::IpAddr::V4(cfg.address))) {
         Some(tokio::net::TcpListener::bind((ip, port)).await?)
     } else {
         None
@@ -1170,6 +1217,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn direct_lan_scope() {
+        let lan = LanBind::parse("10.123.45.3/24", 8788).unwrap();
+        let peer = |ip: &str| Some(ip.parse().unwrap());
+        assert!(lan.allows("10.123.45.3:8788", peer("10.123.45.50")));
+        assert!(!lan.allows("10.123.45.3:8788", peer("10.123.46.50")));
+        assert!(!lan.allows("evil.example:8788", peer("10.123.45.50")));
+        assert!(!lan.allows("10.123.45.3:8788", None));
+        assert!(LanBind::parse("0.0.0.0/24", 8788).is_err());
+        assert!(LanBind::parse("10.123.45.3/0", 8788).is_err());
+    }
     #[test]
     fn range_cases() {
         assert_eq!(range("bytes=2-4", 10), Some((2, 4)));
@@ -1248,6 +1306,7 @@ mod http_tests {
             transfers: Arc::new(transfers::Transfers::open(&base.join("meta.db")).unwrap()),
             origin: None,
             proxy_peer: None,
+            lan: None,
             update: Arc::new(update::Updater::new(base.clone(), base.clone())),
             shutdown: tokio::sync::watch::channel(false).0,
             upgrading: Arc::new(std::sync::atomic::AtomicBool::new(false)),

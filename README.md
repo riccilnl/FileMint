@@ -18,11 +18,11 @@ Create separate data and private configuration directories, then run:
 filemint --root /path/to/data /path/to/private/admin.hash 8788
 ```
 
-Visit http://127.0.0.1:8788 for first-run setup. For a remote host use SSH port forwarding. First-run setup is loopback-only. Do not bind an uninitialized service directly to the network.
+Visit http://127.0.0.1:8788 for first-run setup. For a remote host use SSH port forwarding. By default first-run setup is loopback-only. For an explicitly trusted private LAN, create `lan-bind.txt` alongside the hash file containing the server private IPv4 address and prefix (for example `192.168.1.10/24`) and restart. The service then accepts the exact IP:port Host only from that subnet, including first-run setup. Complete setup promptly; HTTP is unencrypted, and any admitted LAN device can claim an uninitialized account. Do not expose this mode to the Internet. Remove the file to disable direct LAN access.
 
 The administrator can add locations and accounts in Settings. Files stay in their existing directories. Do not include configuration directories in managed roots. Overlapping roots are rejected.
 
-For a trusted internal HTTPS reverse proxy, set the exact HTTPS origin in `origin.txt`, the specific backend interface address in `proxy-bind.txt`, and the proxy's source IP in `proxy-peer.txt`, alongside the administrator hash. Keep the backend inaccessible to other peers. Configure TLS and access restrictions at the proxy; do not trust arbitrary forwarded headers.
+As an alternative to direct LAN mode, for a trusted internal HTTPS reverse proxy, set the exact HTTPS origin in `origin.txt`, the specific backend interface address in `proxy-bind.txt`, and the proxy's source IP in `proxy-peer.txt`, alongside the administrator hash. Keep the backend inaccessible to other peers. Configure TLS and access restrictions at the proxy; do not trust arbitrary forwarded headers.
 
 ## Build
 

@@ -75,7 +75,7 @@ const assert = require("node:assert/strict");
   await page.locator("#settings-users").click();
   await b("添加账户").waitFor();
   await page.locator("#settings-update").click();
-  await page.getByText("FileMint 0.3.0",{exact:true}).waitFor();
+  await page.getByText("FileMint 0.3.1",{exact:true}).waitFor();
   await page.locator("#settings-close").click();
   const desktopWidth=await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth);
   assert(desktopWidth,"desktop horizontal overflow");
