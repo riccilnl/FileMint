@@ -1,6 +1,6 @@
 [package]
 name = "filemint"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.85"
 publish = false
@@ -12,9 +12,19 @@ getrandom = "0.3"
 cap-std = "3.4"
 libc = "0.2"
 serde_json = "1"
+rusqlite = { version = "0.37", features = ["bundled"] }
+sha2 = "0.10"
+base64 = "0.22"
+percent-encoding = "2"
+httpdate = "1"
+roxmltree = "0.20"
+ed25519-dalek = "2.2"
+semver = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+zip = { version = "2.4", default-features = false, features = ["deflate"] }
 http-body-util = "0.1"
 serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "fs", "io-util", "signal"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "fs", "io-util", "signal", "sync"] }
 tokio-util = { version = "0.7", features = ["io"] }
 
 [dev-dependencies]

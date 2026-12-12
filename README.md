@@ -1,36 +1,42 @@
 # FileMint
 
-Independent local filesystem manager. Rust + embedded Web UI; target: a single Linux musl binary for Linux hosts.
+A native Rust file manager with an embedded Web UI. Single static Linux x86-64 musl executable; no Docker or Node runtime required.
 
-## Development baseline
+## Features
 
-For optional CLI provisioning, create an administrator password hash with `cargo run -- --init-password /path/to/private/admin.hash` (password via stdin, minimum 12 bytes). Run against an isolated test directory with `cargo run -- --root /path/to/test-directory /path/to/private/admin.hash 8788`. Open http://127.0.0.1:8788 and set the administrator password on first use if the hash does not exist. First-run setup is loopback-only; keep it off the network. Loopback-only, authenticated browsing, streaming download and directory creation. Do not expose this preview directly to the network.
+- Multiple configured filesystem roots, read-only locations and per-account root grants.
+- Browsing, sorting, recursive name search, upload/download, batch rename/copy/move/delete, and cross-root transfers.
+- Media previews, UTF-8 text editing with revision conflicts, ZIP archives and extraction, persistent resumable upload.
+- Directory favorites, expiring revocable single-file shares, Basic-auth WebDAV.
+- Signed GitHub release staging and systemd-assisted upgrade recovery.
+
+## Run
+
+Create separate data and private configuration directories, then run:
+
+```sh
+filemint --root /path/to/data /path/to/private/admin.hash 8788
+```
+
+Visit http://127.0.0.1:8788 for first-run setup. For a remote host use SSH port forwarding. First-run setup is loopback-only. Do not bind an uninitialized service directly to the network.
+
+The administrator can add locations and accounts in Settings. Files stay in their existing directories. Do not include configuration directories in managed roots. Overlapping roots are rejected.
+
+For a trusted internal HTTPS reverse proxy, set the exact HTTPS origin in `origin.txt`, the specific backend interface address in `proxy-bind.txt`, and the proxy's source IP in `proxy-peer.txt`, alongside the administrator hash. Keep the backend inaccessible to other peers. Configure TLS and access restrictions at the proxy; do not trust arbitrary forwarded headers.
 
 ## Build
 
-Cross-compile on macOS with cargo-zigbuild and an installed musl target:
 ```sh
+cargo test --locked
 cargo zigbuild --locked --release --target x86_64-unknown-linux-musl
 ```
-Validate the binary and Web UI on an isolated Linux host before deployment.
 
-See docs/DEVELOPMENT.md.
+## Boundaries
 
-## Additional file roots
+No silent destination overwrite. Cross-filesystem moves verify copied content and journal interrupted source quarantine. Recovery may leave a destination copy when a move cannot be safely finalized; inspect both locations. Directory copies are not metadata-preserving backups. Symlinks and special files are not followed. External concurrent filesystem mutations are not fully transactional.
 
-Create a `roots.json` next to the administrator hash file and restart the service.
-The default `local` root remains available. Each additional root is explicitly
-configured by the host operator and may be read-only.
+Text editing is limited to 1 MiB UTF-8 files. ZIP extraction rejects traversal and links and has entry/expanded-size limits. Resume uses a persistent upload ID and exact offsets; the UI matches reselected files by size, timestamp, and sampled content. Shares are bound to a file identity, not immutable snapshots.
 
-```json
-[
-  {"id":"documents","label":"Documents","path":"/path/to/documents","read_only":true}
-]
-```
+WebDAV exposes a basic class-1 subset at `/dav/{root}/`: OPTIONS, PROPFIND (depth 0/1), GET/HEAD, new-file PUT, MKCOL, COPY, MOVE, DELETE. Locking and overwrite semantics required by some clients are not supported. Use HTTPS outside loopback.
 
-The current preview supports uploads without overwrite, same-root file and
-directory copying/moving/renaming, recursive deletion, batch results, name
-search (up to 500 hits and 100,000 visited entries), sorting and basic media/text
-previews. Cross-filesystem moves are rejected, and cross-root transfers are not
-implemented yet. Directory copies do not preserve all filesystem metadata and
-reject links/special files. Do not use this preview to replace a backup utility.
+Online upgrade is disabled unless a trusted Ed25519 public key and recovery executable are provisioned. See [deployment](docs/DEVELOPMENT.md).

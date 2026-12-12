@@ -4,16 +4,16 @@ use std::{
     collections::BTreeMap,
     io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, RwLock},
 };
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct RootConfig {
-    id: String,
-    label: String,
-    path: PathBuf,
+pub struct RootConfig {
+    pub id: String,
+    pub label: String,
+    pub path: PathBuf,
     #[serde(default)]
-    read_only: bool,
+    pub read_only: bool,
 }
 #[derive(Clone, Serialize)]
 pub struct RootInfo {
@@ -21,8 +21,48 @@ pub struct RootInfo {
     pub label: String,
     pub read_only: bool,
 }
+type Entries = BTreeMap<String, (RootConfig, Arc<Store>)>;
 pub struct Roots {
-    entries: BTreeMap<String, (RootInfo, Arc<Store>)>,
+    entries: RwLock<Entries>,
+    config: PathBuf,
+    protected: PathBuf,
+}
+fn invalid() -> io::Error {
+    io::ErrorKind::InvalidInput.into()
+}
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+fn overlaps(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+fn normalize(
+    mut item: RootConfig,
+    entries: &Entries,
+    protected: &Path,
+) -> io::Result<(RootConfig, Arc<Store>)> {
+    if !valid_id(&item.id)
+        || item.id == "local"
+        || item.label.trim().is_empty()
+        || item.label.len() > 128
+        || !item.path.is_absolute()
+    {
+        return Err(invalid());
+    }
+    item.path = item.path.canonicalize()?;
+    if overlaps(&item.path, protected)
+        || entries
+            .iter()
+            .any(|(id, (r, _))| id != &item.id && overlaps(&r.path, &item.path))
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let store = Arc::new(Store::new(&item.path)?);
+    Ok((item, store))
 }
 impl Roots {
     pub fn load(default: &Path, config: &Path) -> Result<Self, Box<dyn std::error::Error>> {
@@ -32,63 +72,160 @@ impl Roots {
             Err(e) => return Err(e.into()),
         };
         let mut entries = BTreeMap::new();
+        let default = default.canonicalize()?;
+        let protected = config.parent().ok_or_else(invalid)?.canonicalize()?;
+        // In production config is separate from data. In test layouts protect the config file instead.
+        let protected = if default.starts_with(&protected) {
+            config.to_owned()
+        } else {
+            protected
+        };
         entries.insert(
             "local".into(),
             (
-                RootInfo {
+                RootConfig {
                     id: "local".into(),
                     label: "本地文件".into(),
+                    path: default.clone(),
                     read_only: false,
                 },
-                Arc::new(Store::new(default)?),
+                Arc::new(Store::new(&default)?),
             ),
         );
         for item in items {
-            if item.id.is_empty()
-                || item.id.len() > 64
-                || !item
-                    .id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-                || item.label.trim().is_empty()
-                || !item.path.is_absolute()
-                || entries.contains_key(&item.id)
-            {
-                return Err("invalid or duplicate root".into());
+            if entries.contains_key(&item.id) {
+                return Err(invalid().into());
             }
-            let store = Store::new(&item.path)?;
-            entries.insert(
-                item.id.clone(),
-                (
-                    RootInfo {
-                        id: item.id,
-                        label: item.label,
-                        read_only: item.read_only,
-                    },
-                    Arc::new(store),
-                ),
-            );
+            let item = normalize(item, &entries, &protected)?;
+            entries.insert(item.0.id.clone(), item);
         }
-        Ok(Self { entries })
+        Ok(Self {
+            entries: RwLock::new(entries),
+            config: config.to_owned(),
+            protected,
+        })
     }
     pub fn list(&self) -> Vec<RootInfo> {
         self.entries
+            .read()
+            .unwrap()
             .values()
-            .map(|(info, _)| info.clone())
+            .map(|(r, _)| RootInfo {
+                id: r.id.clone(),
+                label: r.label.clone(),
+                read_only: r.read_only,
+            })
             .collect()
     }
-    pub fn get(&self, id: &str, write: bool) -> io::Result<Arc<Store>> {
-        let (info, store) = self
+    pub fn configs(&self) -> Vec<RootConfig> {
+        self.entries
+            .read()
+            .unwrap()
+            .values()
+            .map(|(r, _)| r.clone())
+            .collect()
+    }
+    fn persist(&self, entries: &Entries) -> io::Result<()> {
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        let rows: Vec<_> = entries
+            .values()
+            .filter(|(r, _)| r.id != "local")
+            .map(|(r, _)| r)
+            .collect();
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).map_err(|_| io::Error::other("random unavailable"))?;
+        let temp = self.config.with_extension(format!(
+            "tmp-{}",
+            random
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        ));
+        let result = (|| -> io::Result<()> {
+            let mut file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&temp)?;
+            serde_json::to_writer_pretty(&mut file, &rows).map_err(io::Error::other)?;
+            file.write_all(b"\n")?;
+            file.sync_all()?;
+            std::fs::rename(&temp, &self.config)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+        result
+    }
+    pub fn upsert(&self, item: RootConfig) -> io::Result<()> {
+        let mut entries = self
             .entries
+            .write()
+            .map_err(|_| io::Error::other("root lock"))?;
+        if let Some((old, _)) = entries.get(&item.id) {
+            if old.path != item.path.canonicalize()? {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+        }
+        let item = normalize(item, &entries, &self.protected)?;
+        let mut next = entries.clone();
+        next.insert(item.0.id.clone(), item);
+        self.persist(&next)?;
+        *entries = next;
+        Ok(())
+    }
+    pub fn remove(&self, id: &str) -> io::Result<()> {
+        if id == "local" {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let mut entries = self
+            .entries
+            .write()
+            .map_err(|_| io::Error::other("root lock"))?;
+        let mut next = entries.clone();
+        next.remove(id).ok_or(io::ErrorKind::NotFound)?;
+        self.persist(&next)?;
+        *entries = next;
+        Ok(())
+    }
+    pub fn get_for(
+        &self,
+        who: &crate::meta::Identity,
+        id: &str,
+        write: bool,
+    ) -> io::Result<Arc<Store>> {
+        let entries = self
+            .entries
+            .read()
+            .map_err(|_| io::Error::other("root lock"))?;
+        let id = if id.is_empty() { "local" } else { id };
+        let (r, store) = entries.get(id).ok_or(io::ErrorKind::NotFound)?;
+        if (write && r.read_only)
+            || (!who.is_admin()
+                && !who
+                    .grants
+                    .iter()
+                    .any(|g| g.root == id && g.path == r.path && (!write || !g.read_only)))
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(store.clone())
+    }
+    pub fn get(&self, id: &str, write: bool) -> io::Result<Arc<Store>> {
+        let entries = self
+            .entries
+            .read()
+            .map_err(|_| io::Error::other("root lock"))?;
+        let (r, store) = entries
             .get(if id.is_empty() { "local" } else { id })
             .ok_or(io::ErrorKind::NotFound)?;
-        if write && info.read_only {
+        if write && r.read_only {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         Ok(store.clone())
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,21 +242,33 @@ mod tests {
         let _guard = Cleanup(base.clone());
         let local = base.join("local");
         let extra = base.join("extra");
-        std::fs::create_dir(&local).unwrap();
-        std::fs::create_dir(&extra).unwrap();
-        let config = base.join("roots.json");
-        std::fs::write(
-            &config,
-            serde_json::json!([{"id":"extra","label":"Extra","path":extra,"read_only":true}])
-                .to_string(),
-        )
-        .unwrap();
-        let roots = Roots::load(&local, &config).unwrap();
-        assert_eq!(roots.list().len(), 2);
-        assert!(roots.get("extra", false).is_ok());
+        let cfg = base.join("config");
+        for p in [&local, &extra, &cfg] {
+            std::fs::create_dir(p).unwrap();
+        }
+        let path = cfg.join("roots.json");
+        let roots = Roots::load(&local, &path).unwrap();
+        let item = RootConfig {
+            id: "extra".into(),
+            label: "Extra".into(),
+            path: extra,
+            read_only: true,
+        };
+        roots.upsert(item).unwrap();
         assert!(roots.get("extra", true).is_err());
-        assert!(roots.get("unknown", false).is_err());
-        roots.get("", true).unwrap().mkdir("new").unwrap();
-        assert!(local.join("new").is_dir());
+        assert!(roots.get("extra", false).is_ok());
+        assert_eq!(Roots::load(&local, &path).unwrap().list().len(), 2);
+        assert!(
+            roots
+                .upsert(RootConfig {
+                    id: "bad".into(),
+                    label: "Bad".into(),
+                    path: base.clone(),
+                    read_only: false
+                })
+                .is_err()
+        );
+        roots.remove("extra").unwrap();
+        assert_eq!(Roots::load(&local, &path).unwrap().list().len(), 1);
     }
 }

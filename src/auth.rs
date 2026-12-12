@@ -12,7 +12,7 @@ const SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
 pub struct Auth {
     hash: Mutex<Option<String>>,
     path: PathBuf,
-    sessions: Mutex<HashMap<String, Instant>>,
+    sessions: Mutex<HashMap<String, (String, Instant)>>,
     last_attempt: Mutex<Option<Instant>>,
 }
 fn random_bytes<const N: usize>() -> io::Result<[u8; N]> {
@@ -27,9 +27,9 @@ pub fn init(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     persist(path, password)?;
     Ok(())
 }
-fn persist(path: &Path, value: &str) -> Result<String, Box<dyn std::error::Error>> {
+pub fn make_hash(value: &str) -> Result<String, Box<dyn std::error::Error>> {
     if !(12..=1024).contains(&value.len()) {
-        return Err("password must be 12–1024 bytes".into());
+        return Err("invalid password length".into());
     }
     let salt = SaltString::encode_b64(&random_bytes::<16>()?)
         .map_err(|e| io::Error::other(e.to_string()))?;
@@ -37,6 +37,23 @@ fn persist(path: &Path, value: &str) -> Result<String, Box<dyn std::error::Error
         .hash_password(value.as_bytes(), &salt)
         .map_err(|e| io::Error::other(e.to_string()))?
         .to_string();
+    Ok(hash)
+}
+pub fn verify_hash(stored: &str, value: &str) -> bool {
+    if value.len() > 1024 {
+        return false;
+    }
+    PasswordHash::new(stored).is_ok_and(|hash| {
+        Argon2::default()
+            .verify_password(value.as_bytes(), &hash)
+            .is_ok()
+    })
+}
+fn persist(path: &Path, value: &str) -> Result<String, Box<dyn std::error::Error>> {
+    if !(12..=1024).contains(&value.len()) {
+        return Err("password must be 12–1024 bytes".into());
+    }
+    let hash = make_hash(value)?;
     let suffix: String = random_bytes::<16>()?
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -89,9 +106,20 @@ impl Auth {
         Ok(())
     }
     pub fn login(&self, password: &str) -> Result<String, u16> {
-        if password.len() > 1024 {
-            return Err(401);
-        }
+        let stored = self
+            .hash
+            .lock()
+            .map_err(|_| 500u16)?
+            .clone()
+            .ok_or(428u16)?;
+        self.login_named("admin", password, &stored)
+    }
+    pub fn verify_admin(&self, value: &str) -> bool {
+        self.hash
+            .lock()
+            .is_ok_and(|h| h.as_ref().is_some_and(|hash| verify_hash(hash, value)))
+    }
+    pub fn login_named(&self, name: &str, value: &str, stored: &str) -> Result<String, u16> {
         {
             let mut last = self.last_attempt.lock().map_err(|_| 500u16)?;
             let now = Instant::now();
@@ -100,33 +128,39 @@ impl Auth {
             }
             *last = Some(now);
         }
-        let stored = self
-            .hash
-            .lock()
-            .map_err(|_| 500u16)?
-            .clone()
-            .ok_or(428u16)?;
-        let hash = PasswordHash::new(&stored).map_err(|_| 500u16)?;
-        Argon2::default()
-            .verify_password(password.as_bytes(), &hash)
-            .map_err(|_| 401u16)?;
+        if !verify_hash(stored, value) {
+            return Err(401);
+        }
         let bytes = random_bytes::<32>().map_err(|_| 500u16)?;
         let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         let mut sessions = self.sessions.lock().map_err(|_| 500u16)?;
         let now = Instant::now();
-        sessions.retain(|_, t| *t > now);
+        sessions.retain(|_, (_, t)| *t > now);
         if sessions.len() >= 128 {
             return Err(429);
         }
-        sessions.insert(token.clone(), now + SESSION_TTL);
+        sessions.insert(token.clone(), (name.to_owned(), now + SESSION_TTL));
         Ok(token)
     }
+    pub fn principal(&self, token: &str) -> Option<String> {
+        if token.len() != 64 {
+            return None;
+        }
+        self.sessions
+            .lock()
+            .ok()?
+            .get(token)
+            .filter(|(_, t)| *t > Instant::now())
+            .map(|(n, _)| n.clone())
+    }
+    #[cfg(test)]
     pub fn valid(&self, token: &str) -> bool {
-        token.len() == 64
-            && self
-                .sessions
-                .lock()
-                .is_ok_and(|s| s.get(token).is_some_and(|t| *t > Instant::now()))
+        self.principal(token).is_some()
+    }
+    pub fn revoke_user(&self, name: &str) {
+        if let Ok(mut s) = self.sessions.lock() {
+            s.retain(|_, (n, _)| n != name);
+        }
     }
     pub fn logout(&self, token: &str) {
         if let Ok(mut s) = self.sessions.lock() {
