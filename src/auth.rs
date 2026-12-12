@@ -134,3 +134,39 @@ impl Auth {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn first_run_and_session_lifecycle() {
+        let base = std::env::temp_dir().join(format!("filemint-auth-test-{}", std::process::id()));
+        std::fs::create_dir(&base).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = Cleanup(base.clone());
+        let path = base.join("test.hash");
+        let value: String = random_bytes::<24>()
+            .unwrap()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let auth = Auth::new(&path).unwrap();
+        assert!(auth.needs_setup());
+        auth.setup(&value).unwrap();
+        assert!(!auth.needs_setup());
+        assert_eq!(auth.setup(&value), Err(409));
+        let token = auth.login(&value).unwrap();
+        assert!(auth.valid(&token));
+        auth.logout(&token);
+        assert!(!auth.valid(&token));
+        let restarted = Auth::new(&path).unwrap();
+        assert!(!restarted.needs_setup());
+        assert!(!restarted.valid(&token));
+        assert!(restarted.login(&value).is_ok());
+    }
+}
