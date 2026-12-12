@@ -105,15 +105,16 @@ impl Roots {
             protected,
         })
     }
-    pub fn list(&self) -> Vec<RootInfo> {
+    pub fn list_for(&self, who: &crate::meta::Identity) -> Vec<RootInfo> {
         self.entries
             .read()
             .unwrap()
             .values()
+            .filter(|(r, _)| who.permits_config(r, false))
             .map(|(r, _)| RootInfo {
                 id: r.id.clone(),
                 label: r.label.clone(),
-                read_only: r.read_only,
+                read_only: !who.permits_config(r, true),
             })
             .collect()
     }
@@ -189,30 +190,12 @@ impl Roots {
         *entries = next;
         Ok(())
     }
-    pub fn get_for(
+    fn resolve<T>(
         &self,
-        who: &crate::meta::Identity,
         id: &str,
-        write: bool,
-    ) -> io::Result<Arc<Store>> {
-        let entries = self
-            .entries
-            .read()
-            .map_err(|_| io::Error::other("root lock"))?;
-        let id = if id.is_empty() { "local" } else { id };
-        let (r, store) = entries.get(id).ok_or(io::ErrorKind::NotFound)?;
-        if (write && r.read_only)
-            || (!who.is_admin()
-                && !who
-                    .grants
-                    .iter()
-                    .any(|g| g.root == id && g.path == r.path && (!write || !g.read_only)))
-        {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        Ok(store.clone())
-    }
-    pub fn get(&self, id: &str, write: bool) -> io::Result<Arc<Store>> {
+        check: impl FnOnce(&RootConfig) -> bool,
+        output: impl FnOnce(&RootConfig, &Arc<Store>) -> T,
+    ) -> io::Result<T> {
         let entries = self
             .entries
             .read()
@@ -220,10 +203,54 @@ impl Roots {
         let (r, store) = entries
             .get(if id.is_empty() { "local" } else { id })
             .ok_or(io::ErrorKind::NotFound)?;
-        if write && r.read_only {
+        if !check(r) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        Ok(store.clone())
+        Ok(output(r, store))
+    }
+    pub fn get_for(
+        &self,
+        who: &crate::meta::Identity,
+        id: &str,
+        write: bool,
+    ) -> io::Result<Arc<Store>> {
+        self.resolve(
+            id,
+            |r| who.permits_config(r, write),
+            |_, store| store.clone(),
+        )
+    }
+    pub fn get_for_config(
+        &self,
+        who: &crate::meta::Identity,
+        id: &str,
+        write: bool,
+    ) -> io::Result<(RootConfig, Arc<Store>)> {
+        self.resolve(
+            id,
+            |r| who.permits_config(r, write),
+            |r, store| (r.clone(), store.clone()),
+        )
+    }
+    pub fn get_bound_for(
+        &self,
+        who: &crate::meta::Identity,
+        id: &str,
+        path: &Path,
+        write: bool,
+    ) -> io::Result<Arc<Store>> {
+        self.resolve(
+            id,
+            |r| r.path == path && who.permits_config(r, write),
+            |_, store| store.clone(),
+        )
+    }
+    pub fn get_bound(&self, id: &str, path: &Path, write: bool) -> io::Result<Arc<Store>> {
+        self.resolve(
+            id,
+            |r| r.path == path && (!write || !r.read_only),
+            |_, store| store.clone(),
+        )
     }
 }
 #[cfg(test)]
@@ -246,18 +273,41 @@ mod tests {
         for p in [&local, &extra, &cfg] {
             std::fs::create_dir(p).unwrap();
         }
+        let extra = extra.canonicalize().unwrap();
+        let local = local.canonicalize().unwrap();
         let path = cfg.join("roots.json");
         let roots = Roots::load(&local, &path).unwrap();
         let item = RootConfig {
             id: "extra".into(),
             label: "Extra".into(),
-            path: extra,
+            path: extra.clone(),
             read_only: true,
         };
         roots.upsert(item).unwrap();
-        assert!(roots.get("extra", true).is_err());
-        assert!(roots.get("extra", false).is_ok());
-        assert_eq!(Roots::load(&local, &path).unwrap().list().len(), 2);
+        let admin = crate::meta::Identity::admin();
+        assert!(roots.get_for(&admin, "extra", true).is_err());
+        assert!(roots.get_for(&admin, "extra", false).is_ok());
+        let user = crate::meta::Identity {
+            name: "reader".into(),
+            grants: vec![crate::meta::Grant {
+                root: "extra".into(),
+                path: extra.clone(),
+                read_only: false,
+            }],
+        };
+        assert_eq!(roots.list_for(&user).len(), 1);
+        assert!(roots.list_for(&user)[0].read_only);
+        assert!(roots.get_for(&user, "local", false).is_err());
+        assert!(roots.get_bound_for(&user, "extra", &extra, false).is_ok());
+        assert!(roots.get_bound_for(&user, "extra", &extra, true).is_err());
+        assert!(roots.get_bound_for(&admin, "extra", &local, false).is_err());
+        assert_eq!(
+            Roots::load(&local, &path)
+                .unwrap()
+                .list_for(&crate::meta::Identity::admin())
+                .len(),
+            2
+        );
         assert!(
             roots
                 .upsert(RootConfig {
@@ -269,6 +319,14 @@ mod tests {
                 .is_err()
         );
         roots.remove("extra").unwrap();
-        assert_eq!(Roots::load(&local, &path).unwrap().list().len(), 1);
+        assert!(roots.list_for(&user).is_empty());
+        assert!(roots.get_bound_for(&admin, "extra", &extra, false).is_err());
+        assert_eq!(
+            Roots::load(&local, &path)
+                .unwrap()
+                .list_for(&crate::meta::Identity::admin())
+                .len(),
+            1
+        );
     }
 }

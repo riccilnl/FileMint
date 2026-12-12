@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
-fn db(e: impl std::fmt::Display) -> io::Error {
+fn db_error(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
 #[derive(Deserialize)]
@@ -39,9 +39,9 @@ pub struct Uploads {
 }
 impl Uploads {
     pub fn open(path: &Path) -> io::Result<Self> {
-        let db = Connection::open(path).map_err(db)?;
+        let db = Connection::open(path).map_err(db_error)?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
-CREATE TABLE IF NOT EXISTS resumable(id TEXT PRIMARY KEY,owner TEXT NOT NULL,root TEXT NOT NULL,root_path TEXT NOT NULL,path TEXT NOT NULL,total INTEGER NOT NULL,tag TEXT NOT NULL,identity TEXT NOT NULL,done INTEGER NOT NULL DEFAULT 0);").map_err(crate::uploads::db)?;
+CREATE TABLE IF NOT EXISTS resumable(id TEXT PRIMARY KEY,owner TEXT NOT NULL,root TEXT NOT NULL,root_path TEXT NOT NULL,path TEXT NOT NULL,total INTEGER NOT NULL,tag TEXT NOT NULL,identity TEXT NOT NULL,done INTEGER NOT NULL DEFAULT 0);").map_err(db_error)?;
         Ok(Self { db: Mutex::new(db) })
     }
     fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
@@ -58,16 +58,10 @@ CREATE TABLE IF NOT EXISTS resumable(id TEXT PRIMARY KEY,owner TEXT NOT NULL,roo
         })
     }
     fn resolve(row: &Row, who: &Identity, roots: &Roots) -> io::Result<Arc<Store>> {
-        if row.owner != who.name
-            || !who.permits(roots, &row.root, true)
-            || !roots
-                .configs()
-                .iter()
-                .any(|r| r.id == row.root && r.path == row.root_path)
-        {
+        if row.owner != who.name {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        roots.get(&row.root, true)
+        roots.get_bound_for(who, &row.root, &row.root_path, true)
     }
     fn progress(db: &Connection, row: &Row, store: &Store) -> io::Result<Progress> {
         let (offset, done) = if row.done {
@@ -77,7 +71,7 @@ CREATE TABLE IF NOT EXISTS resumable(id TEXT PRIMARY KEY,owner TEXT NOT NULL,roo
         };
         if done && !row.done {
             db.execute("UPDATE resumable SET done=1 WHERE id=?1", [&row.id])
-                .map_err(crate::uploads::db)?;
+                .map_err(db_error)?;
         }
         Ok(Progress {
             id: row.id.clone(),
@@ -87,7 +81,7 @@ CREATE TABLE IF NOT EXISTS resumable(id TEXT PRIMARY KEY,owner TEXT NOT NULL,roo
         })
     }
     fn load(db: &Connection, id: &str) -> io::Result<Row> {
-        db.query_row("SELECT id,owner,root,root_path,path,total,tag,identity,done FROM resumable WHERE id=?1",[id],Self::row).optional().map_err(crate::uploads::db)?.ok_or(io::ErrorKind::NotFound.into())
+        db.query_row("SELECT id,owner,root,root_path,path,total,tag,identity,done FROM resumable WHERE id=?1",[id],Self::row).optional().map_err(db_error)?.ok_or(io::ErrorKind::NotFound.into())
     }
     pub fn start(&self, who: &Identity, roots: &Roots, q: Start) -> io::Result<Progress> {
         if q.total == 0
@@ -97,21 +91,16 @@ CREATE TABLE IF NOT EXISTS resumable(id TEXT PRIMARY KEY,owner TEXT NOT NULL,roo
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let root = roots
-            .configs()
-            .into_iter()
-            .find(|r| r.id == q.root)
-            .ok_or(io::ErrorKind::NotFound)?;
-        if !who.permits(roots, &q.root, true) {
-            return Err(io::ErrorKind::PermissionDenied.into());
+        if q.root.is_empty() {
+            return Err(io::ErrorKind::NotFound.into());
         }
-        let store = roots.get(&q.root, true)?;
+        let (root, store) = roots.get_for_config(who, &q.root, true)?;
         let conn = self
             .db
             .lock()
             .map_err(|_| io::Error::other("upload lock"))?;
         let path = root.path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
-        let existing=conn.query_row("SELECT id,owner,root,root_path,path,total,tag,identity,done FROM resumable WHERE owner=?1 AND root=?2 AND root_path=?3 AND path=?4 AND done=0",params![who.name,q.root,path,q.path],Self::row).optional().map_err(db)?;
+        let existing=conn.query_row("SELECT id,owner,root,root_path,path,total,tag,identity,done FROM resumable WHERE owner=?1 AND root=?2 AND root_path=?3 AND path=?4 AND done=0",params![who.name,q.root,path,q.path],Self::row).optional().map_err(db_error)?;
         if let Some(row) = existing {
             if row.total != q.total || row.tag != q.tag {
                 return Err(io::ErrorKind::AlreadyExists.into());
@@ -124,7 +113,7 @@ CREATE TABLE IF NOT EXISTS resumable(id TEXT PRIMARY KEY,owner TEXT NOT NULL,roo
                 [&who.name],
                 |r| r.get(0),
             )
-            .map_err(db)?;
+            .map_err(db_error)?;
         if count >= 32 {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -133,7 +122,7 @@ CREATE TABLE IF NOT EXISTS resumable(id TEXT PRIMARY KEY,owner TEXT NOT NULL,roo
         let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         let identity = store.resume_create(&q.path, &id)?;
         if let Err(e)=conn.execute("INSERT INTO resumable(id,owner,root,root_path,path,total,tag,identity) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![id,who.name,q.root,path,q.path,q.total,q.tag,identity]){
-            let _=store.resume_cancel(&q.path,&id,&identity);return Err(db(e));
+            let _=store.resume_cancel(&q.path,&id,&identity);return Err(db_error(e));
         }
         Ok(Progress {
             id,
@@ -182,7 +171,7 @@ CREATE TABLE IF NOT EXISTS resumable(id TEXT PRIMARY KEY,owner TEXT NOT NULL,roo
             store.resume_append(&row.path, id, &row.identity, offset, row.total, data)?;
         if done {
             conn.execute("UPDATE resumable SET done=1 WHERE id=?1", [id])
-                .map_err(db)?;
+                .map_err(db_error)?;
         }
         Ok(Progress {
             id: id.into(),
@@ -202,7 +191,7 @@ CREATE TABLE IF NOT EXISTS resumable(id TEXT PRIMARY KEY,owner TEXT NOT NULL,roo
             store.resume_cancel(&row.path, id, &row.identity)?;
         }
         conn.execute("DELETE FROM resumable WHERE id=?1", [id])
-            .map_err(db)?;
+            .map_err(db_error)?;
         Ok(())
     }
 }

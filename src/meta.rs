@@ -46,18 +46,13 @@ impl Identity {
     pub fn is_admin(&self) -> bool {
         self.name == "admin"
     }
-    pub fn permits(&self, roots: &Roots, root: &str, write: bool) -> bool {
-        if self.is_admin() {
-            return true;
-        }
-        let root = if root.is_empty() { "local" } else { root };
-        roots.configs().iter().any(|r| {
-            r.id == root
-                && self
+    pub fn permits_config(&self, root: &crate::roots::RootConfig, write: bool) -> bool {
+        (!write || !root.read_only)
+            && (self.is_admin()
+                || self
                     .grants
                     .iter()
-                    .any(|g| g.root == r.id && g.path == r.path && (!write || !g.read_only))
-        })
+                    .any(|g| g.root == root.id && g.path == root.path && (!write || !g.read_only)))
     }
 }
 #[derive(Deserialize)]

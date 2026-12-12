@@ -64,14 +64,13 @@ impl Store {
     }
     pub fn stat(&self, path: &str) -> io::Result<Entry> {
         if path.is_empty() {
+            let meta = self.root.dir_metadata()?;
             return Ok(Entry {
                 name: String::new(),
                 kind: "directory",
                 size: 0,
-                etag: etag(&self.root.dir_metadata()?),
-                modified: self
-                    .root
-                    .dir_metadata()?
+                etag: etag(&meta),
+                modified: meta
                     .modified()
                     .ok()
                     .and_then(|t| t.into_std().duration_since(UNIX_EPOCH).ok())
@@ -140,6 +139,10 @@ impl Store {
             (a.kind != "directory", &a.name).cmp(&(b.kind != "directory", &b.name))
         });
         Ok(result)
+    }
+    pub fn check_directory(&self, path: &str) -> io::Result<()> {
+        self.directory(&parts(path)?)?;
+        Ok(())
     }
     pub fn mkdir(&self, path: &str) -> io::Result<()> {
         let segments = parts(path)?;

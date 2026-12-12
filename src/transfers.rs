@@ -60,17 +60,9 @@ impl Transfers {
         let mut pending = Vec::new();
         for rec in Self::rows(&conn)? {
             let r = &rec.recovery;
-            let result = if roots
-                .configs()
-                .iter()
-                .any(|x| x.id == r.root && x.path == rec.root_path)
-            {
-                roots
-                    .get(&r.root, true)
-                    .and_then(|s| s.restore_move(&r.source, &r.id))
-            } else {
-                Err(io::ErrorKind::PermissionDenied.into())
-            };
+            let result = roots
+                .get_bound(&r.root, &rec.root_path, true)
+                .and_then(|s| s.restore_move(&r.source, &r.id));
             if result.is_ok() {
                 conn.execute("DELETE FROM moves WHERE id=?1", [&r.id])
                     .map_err(db)?;
@@ -102,20 +94,18 @@ impl Transfers {
         } else {
             target_root
         };
-        let src = roots.get_for(who, root, true)?;
+        let (config, src) = roots.get_for_config(who, root, true)?;
         let dst = roots.get_for(who, target_root, true)?;
         match src.move_between(source, &dst, target) {
             Ok(()) => return Ok(()),
             Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {}
             Err(e) => return Err(e),
         }
-        self.cross(roots, root, source, target_root, target, src, dst)
+        self.cross(&config, source, target_root, target, src, dst)
     }
-    #[allow(clippy::too_many_arguments)]
     fn cross(
         &self,
-        roots: &Roots,
-        root: &str,
+        config: &crate::roots::RootConfig,
         source: &str,
         target_root: &str,
         target: &str,
@@ -126,11 +116,6 @@ impl Transfers {
             .db
             .lock()
             .map_err(|_| io::Error::other("transfer lock"))?;
-        let config = roots
-            .configs()
-            .into_iter()
-            .find(|r| r.id == root)
-            .ok_or(io::ErrorKind::NotFound)?;
         let mut bytes = [0u8; 32];
         getrandom::fill(&mut bytes).map_err(|_| io::Error::other("random unavailable"))?;
         let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
@@ -138,7 +123,7 @@ impl Transfers {
             "INSERT INTO moves VALUES(?1,?2,?3,?4,?5,?6)",
             params![
                 id,
-                root,
+                config.id,
                 config.path.to_str().ok_or(io::ErrorKind::InvalidInput)?,
                 source,
                 target_root,
