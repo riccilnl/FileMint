@@ -109,9 +109,49 @@ function emptyState(data){const state=$("empty-state");state.hidden=!!data.lengt
   else{title="此目录为空";detail=currentRoot()?.read_only?"此位置为只读。":"可以新建目录或上传文件。";}
   $("empty-title").textContent=title;$("empty-detail").textContent=detail;$("retry").hidden=!retryTarget||loading;state.hidden=state.hidden||(!me&&!loading);
 }
+// Fixed, local SVG symbols: suffix affects appearance only, never file permissions.
+const fileTypes=[
+  ["image","图片","jpg jpeg png gif webp avif bmp ico svg heic heif tif tiff raw dng"],
+  ["video","视频","mp4 m4v mkv mov webm avi wmv flv mpg mpeg m2ts rmvb 3gp"],
+  ["audio","音频","mp3 flac wav m4a aac ogg opus wma aiff alac ape dsf"],
+  ["book","电子书","epub mobi azw azw3 fb2 cbz cbr"],
+  ["pdf","PDF 文档","pdf"],
+  ["document","文档","txt md markdown rst log doc docx odt rtf pages ppt pptx odp"],
+  ["data","表格或数据","csv tsv xls xlsx ods numbers json jsonl yaml yml toml"],
+  ["archive","压缩包","zip 7z rar tar gz bz2 xz zst tgz tbz tbz2 txz"],
+  ["code","代码或配置","rs go py js jsx mjs cjs ts tsx html htm css scss less sh bash zsh fish ini conf cfg xml c h cpp hpp java kt swift php rb sql lua vue svelte"],
+  ["application","程序或安装包","apk ipa exe msi dmg pkg deb rpm appimage bin wasm"],
+];
+const suffixTypes=new Map(fileTypes.flatMap(([type,label,exts])=>exts.split(" ").map(ext=>[ext,{type,label}])));
+const iconPaths={
+  directory:"M3 7V5a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z M3 9h18",
+  file:"M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z M14 2v6h6",
+  image:"M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z M3 16l5-5 4 4 3-3 6 6 M14 7h.01",
+  video:"M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z M10 8l6 4-6 4Z M3 8h3 M3 16h3 M18 8h3 M18 16h3",
+  audio:"M9 18V5l12-3v13 M9 18a3 2 0 1 1-3-2 3 2 0 0 1 3 2Z M21 15a3 2 0 1 1-3-2 3 2 0 0 1 3 2Z M9 9l12-3",
+  book:"M12 5C9 2 5 2 2 3v16c4-1 7-1 10 2 3-3 6-3 10-2V3c-3-1-7-1-10 2Z M12 5v16 M5 7l4 1 M15 8l4-1",
+  pdf:"M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z M14 2v6h6 M7 17c3-1 6-6 5-7-2-1-2 7 4 7 3 0 1-3-2-2-3 0-8 1-7 2Z",
+  document:"M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z M14 2v6h6 M8 12h8 M8 16h8",
+  data:"M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z M3 9h18 M3 15h18 M9 9v12 M15 9v12",
+  archive:"M4 7h16v14H4Z M3 3h18v4H3Z M12 7v2 M10 9h2 M12 11h2 M10 13h2 M12 15v4h3v-4Z",
+  code:"M8 6l-6 6 6 6 M16 6l6 6-6 6 M14 3l-4 18",
+  application:"M4 4h16v16H4Z M4 9h16 M7 6.5h.01 M10 6.5h.01 M8 13l3 3-3 3 M13 19h4",
+  symlink:"M10 13a4 4 0 0 0 6 0l4-4a4 4 0 0 0-6-6l-2 2 M14 11a4 4 0 0 0-6 0l-4 4a4 4 0 0 0 6 6l2-2",
+  other:"M12 3l9 5v8l-9 5-9-5V8Z M3 8l9 5 9-5 M12 13v8"
+};
+function fileIcon(e){
+  const name=basename(e.name),dot=name.lastIndexOf(".");
+  const suffix=dot>0?name.slice(dot+1).toLowerCase():"";
+  const info=e.kind==="directory"?{type:"directory",label:"文件夹"}:e.kind==="symlink"?{type:"symlink",label:"符号链接"}:e.kind==="file"?(suffixTypes.get(suffix)||{type:"file",label:"文件"}):{type:"other",label:"其他"};
+  const wrap=element("span",null,"file-icon icon-"+info.type);
+  wrap.setAttribute("role","img");wrap.setAttribute("aria-label",info.label);wrap.title=info.label;wrap.dataset.fileType=info.type;
+  const ns="http://www.w3.org/2000/svg",svg=document.createElementNS(ns,"svg"),shape=document.createElementNS(ns,"path");
+  for(const [key,val] of Object.entries({viewBox:"0 0 24 24",fill:"none",stroke:"currentColor","stroke-width":"1.7","stroke-linecap":"round","stroke-linejoin":"round","aria-hidden":"true",focusable:"false"}))svg.setAttribute(key,val);
+  shape.setAttribute("d",iconPaths[info.type]);svg.append(shape);wrap.append(svg);return wrap;
+}
 function render(){closeFileMenu();const data=visible(),tbody=$("entries");tbody.replaceChildren();$("clear-search").hidden=!searchResults&&!searching;for(const e of data){
   const row=tbody.insertRow(),check=document.createElement("input");check.type="checkbox";check.setAttribute("aria-label","选择 "+e.name);check.checked=selected.has(e.full);check.onchange=()=>{if(blocked())return;check.checked?selected.add(e.full):selected.delete(e.full);selection();};row.insertCell().append(check);
-  const cell=element("div",null,"file-cell"),kind=element("span",({directory:"目录",file:"文件",symlink:"链接",other:"其他"})[e.kind]||"其他","kind "+e.kind);kind.setAttribute("aria-hidden","true");cell.append(kind);
+  const cell=element("div",null,"file-cell");cell.append(fileIcon(e));
   if(e.kind==="directory"||e.kind==="file"){const b=button(e.name,()=>{if(!blocked())e.kind==="directory"?load(e.full):preview(e);},"name");b.title=e.full;cell.append(b);}else{const label=element("span",e.name,"file-label");label.title=e.full;cell.append(label);}
   row.insertCell().append(cell);row.insertCell().textContent=e.kind==="file"&&e.size!=null?size(e.size):"—";row.insertCell().textContent=e.modified==null?"—":new Date(e.modified*1000).toLocaleString();
   const op=row.insertCell(),trigger=button("⋯",()=>showFileMenu(e,trigger),"row-action");

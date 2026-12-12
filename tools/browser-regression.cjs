@@ -10,6 +10,9 @@ const sleep = ms => new Promise(r=>setTimeout(r,ms));
   page.on("pageerror",e=>errors.push(e.message));
   let failOther=true,failLocal=false,delayLocal=0;
   const rows=Array.from({length:105},(_,i)=>({name:i===0?"same.txt":i===1?"long-file-name-".repeat(20)+".txt":i===2?"folder":"file-"+i+".txt",kind:i===2?"directory":"file",size:1234,modified:1700000000}));
+  const iconFixtures=[["PHOTO.JPG","file","image"],["movie.mkv","file","video"],["song.flac","file","audio"],["book.epub","file","book"],["paper.PDF","file","pdf"],["report.docx","file","document"],["sheet.xlsx","file","data"],["bundle.tar.gz","file","archive"],["main.ts","file","code"],["installer.apk","file","application"],["unknown.xyz","file","file"],["README","file","file"],[".gitignore","file","file"],["folder.mp4","directory","directory"],["link.pdf","symlink","symlink"],["special","other","other"]];
+  for(const [i,[name,kind]] of iconFixtures.entries())Object.assign(rows[i+3],{name,kind});
+
   const roots=[{id:"local",label:"Local",read_only:false},{id:"other",label:"Other",read_only:false},{id:"readonly",label:"Read only",read_only:true}];
   try {
     await page.route("http://audit.test/**",async r=>{
@@ -31,7 +34,7 @@ const sleep = ms => new Promise(r=>setTimeout(r,ms));
       if(x==="/api/batch"){const data=r.request().postDataJSON();writes.push(data);return out(data.items.map(i=>({path:i.path,status:200,message:"ok"})));}
       if(x==="/api/settings/roots"){await sleep(500);return out([{id:"local",label:"Local",path:"/fixture",read_only:false}]);}
       if(x==="/api/settings/users")return out([]);
-      if(x==="/api/update")return out({version:"0.4.1",enabled:false});
+      if(x==="/api/update")return out({version:"0.4.2",enabled:false});
       if(x==="/api/download")return r.fulfill({body:"fixture"});
       if(x==="/api/text")return out({text:"fixture",revision:"test"});
       return out([]);
@@ -41,6 +44,15 @@ const sleep = ms => new Promise(r=>setTimeout(r,ms));
     const location=name=>page.locator("#roots").getByRole("button",{name,exact:true});
     const waitReady=()=>page.waitForFunction(()=>document.querySelector("#file-region").getAttribute("aria-busy")==="false"&&!document.querySelector("#search").disabled);
     await page.goto("http://audit.test/");await row().waitFor();await waitReady();
+    for(const [name,kind,type] of iconFixtures){
+      const icon=page.locator("#entries tr").filter({has:page.getByRole("checkbox",{name:"选择 "+name,exact:true})}).locator(".file-icon");
+      assert.equal(await icon.getAttribute("data-file-type"),type);
+      assert.equal(await icon.locator("svg path").count(),1);
+      assert.equal(await icon.textContent(),"");
+    }
+    assert.equal(await page.locator("#entries .kind").count(),0);
+    console.log("PASS: file type icons, case-insensitive suffixes, compound archives, no suffix, folder/link priority");
+
     for(const width of [1440,1024,768,390,320]){
       await page.setViewportSize({width,height:844});
       const m=await page.evaluate(()=>{const rect=s=>document.querySelector(s).getBoundingClientRect(),reg=document.querySelector("#file-region");return {width:innerWidth,docWidth:document.documentElement.scrollWidth,docHeight:document.documentElement.scrollHeight,viewport:innerHeight,listTop:Math.round(rect("#file-region").top),listHeight:Math.round(rect("#file-region").height),scrollHeight:reg.scrollHeight,footBottom:Math.round(rect(".foot").bottom),rowHeight:Math.round(rect("tbody tr").height)};});
@@ -55,7 +67,7 @@ const sleep = ms => new Promise(r=>setTimeout(r,ms));
     await location("Local").click();await row().waitFor();await waitReady();
     await page.locator("#search").fill("old");await page.locator("#deep-search").click();await page.locator("#search").fill("new");await sleep(750);assert.equal(await page.getByRole("button",{name:"old-search-result.txt"}).count(),0);assert.equal(await page.locator("#search").inputValue(),"new");
     await page.locator("#search").fill("");await row().waitFor();
-    await page.locator("#settings").click();await page.locator("#settings-update").click();await page.getByText("FileMint 0.4.1",{exact:true}).waitFor();await sleep(600);assert.equal(await page.getByRole("button",{name:"添加位置",exact:true}).count(),0);assert(await page.getByRole("button",{name:"检查并下载更新"}).isDisabled());await page.locator("#settings-close").click();
+    await page.locator("#settings").click();await page.locator("#settings-update").click();await page.getByText("FileMint 0.4.2",{exact:true}).waitFor();await sleep(600);assert.equal(await page.getByRole("button",{name:"添加位置",exact:true}).count(),0);assert(await page.getByRole("button",{name:"检查并下载更新"}).isDisabled());await page.locator("#settings-close").click();
     await page.getByRole("button",{name:"操作 same.txt",exact:true}).click();assert(await page.getByRole("menuitem",{name:"重命名",exact:true}).isEnabled());await page.keyboard.press("Escape");assert(await page.locator("#file-menu").isHidden());assert(!(await pick().isChecked()));await pick().check();await page.locator("#copy").click();await page.locator("#transfer-root").selectOption("other");await page.locator("#transfer-folders").getByRole("button",{name:"target",exact:true}).click();await page.waitForFunction(()=>document.querySelector("#transfer-path").textContent==="/target"&&!document.querySelector("#transfer-form button[type=submit]").disabled);await page.locator("#transfer-form button[type=submit]").click();await waitReady();assert.equal(writes[0].root,"local");assert.equal(writes[0].target_root,"other");assert.equal(writes[0].items[0].target,"target/same.txt");
     await page.locator("#select-all").check();await page.locator("#delete").click();await page.locator("#operation-form button[type=submit]").click();await waitReady();assert.deepEqual(writes.slice(1).map(w=>w.items.length),[100,5]);
     await row().click();await page.getByRole("button",{name:"编辑",exact:true}).click();await page.locator(".text-editor").fill("changed");await page.locator("#preview-close").click();await page.locator("#operation-cancel").click();assert(await page.locator("#preview-dialog").evaluate(d=>d.open));assert.equal(await page.locator(".text-editor").inputValue(),"changed");await page.locator("#preview-close").click();await page.locator("#operation-form button[type=submit]").click();await page.locator("#preview-dialog").waitFor({state:"hidden"});
