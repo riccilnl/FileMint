@@ -8,6 +8,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn valid_length(value: &str) -> bool {
+    value.chars().count() >= 6 && value.len() <= 1024
+}
+
 const SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
 pub struct Auth {
     hash: Mutex<Option<String>>,
@@ -28,7 +32,7 @@ pub fn init(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 pub fn make_hash(value: &str) -> Result<String, Box<dyn std::error::Error>> {
-    if !(12..=1024).contains(&value.len()) {
+    if !valid_length(value) {
         return Err("invalid password length".into());
     }
     let salt = SaltString::encode_b64(&random_bytes::<16>()?)
@@ -50,8 +54,8 @@ pub fn verify_hash(stored: &str, value: &str) -> bool {
     })
 }
 fn persist(path: &Path, value: &str) -> Result<String, Box<dyn std::error::Error>> {
-    if !(12..=1024).contains(&value.len()) {
-        return Err("password must be 12–1024 bytes".into());
+    if !valid_length(value) {
+        return Err("password must contain at least 6 characters and at most 1024 bytes".into());
     }
     let hash = make_hash(value)?;
     let suffix: String = random_bytes::<16>()?
@@ -95,7 +99,7 @@ impl Auth {
         self.hash.lock().is_ok_and(|h| h.is_none())
     }
     pub fn setup(&self, value: &str) -> Result<(), u16> {
-        if !(12..=1024).contains(&value.len()) {
+        if !valid_length(value) {
             return Err(400);
         }
         let mut hash = self.hash.lock().map_err(|_| 500u16)?;
@@ -172,6 +176,15 @@ impl Auth {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn minimum_length_inclusive() {
+        assert!(!valid_length("abcde"));
+        assert!(valid_length("abcdef"));
+        assert!(valid_length("1234567"));
+        assert!(!valid_length("中文测试"));
+        assert!(valid_length("中文六位测试"));
+        assert!(!valid_length(&"a".repeat(1025)));
+    }
     #[test]
     fn first_run_and_session_lifecycle() {
         let base = std::env::temp_dir().join(format!("filemint-auth-test-{}", std::process::id()));
