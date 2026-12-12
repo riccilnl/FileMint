@@ -56,6 +56,18 @@ async fn login(State(state): State<AppState>, Json(body): Json<Login>) -> Respon
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
+async fn setup_status(State(state): State<AppState>) -> Json<bool> {
+    Json(state.auth.needs_setup())
+}
+async fn setup(State(state): State<AppState>, Json(body): Json<Login>) -> Response {
+    match tokio::task::spawn_blocking(move || state.auth.setup(&body.password)).await {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(code)) => StatusCode::from_u16(code)
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+            .into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
 async fn logout(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     state.auth.logout(session(&headers));
     (
@@ -212,7 +224,7 @@ async fn local_only(
         }
     }
     if req.uri().path().starts_with("/api/")
-        && req.uri().path() != "/api/login"
+        && !matches!(req.uri().path(), "/api/login" | "/api/setup")
         && !state.auth.valid(session(req.headers()))
     {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -273,6 +285,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/files", get(list))
         .route("/api/download", get(download))
         .route("/api/login", post(login))
+        .route("/api/setup", get(setup_status).post(setup))
         .route("/api/logout", post(logout))
         .route("/api/mkdir", post(mkdir))
         .with_state(state.clone())
