@@ -28,8 +28,60 @@ function renderRoots(){const box=$("roots");box.replaceChildren();for(const r of
 function renderFavorites(){const box=$("favorites");box.replaceChildren();for(const f of favorites.filter(f=>roots.some(r=>r.id===f.root))){const label=(roots.find(r=>r.id===f.root)?.label||f.root)+" / "+(f.path||"");const b=button(label,()=>{if(!busy){drawer(false);load(f.path,f.root);}},"location");b.title=label;b.classList.toggle("active",ready&&f.root===root&&f.path===path);b.disabled=busy;box.append(b);}if(!box.childElementCount)box.append(element("p","暂无收藏","side-empty"));}
 async function refreshFavorites(){favorites=await getJSON("/api/favorites");renderFavorites();selection();}
 function visible(){const q=$("search").value.toLowerCase(),data=searchResults||entries.filter(x=>x.name.toLowerCase().includes(q)),sort=$("sort").value;return [...data].sort((a,b)=>Number(b.kind==="directory")-Number(a.kind==="directory")||((sort==="name"?a.name.localeCompare(b.name,undefined,{numeric:true}):(a[sort]||0)-(b[sort]||0)||a.name.localeCompare(b.name))*(sortDescending?-1:1)));}
+// Row menus always operate on exactly one item; batch selection remains separate.
+let menuTarget=null;
+const rowActions=[["rename","重命名"],["copy","复制到…"],["move","移动到…"],["archive","压缩"],["extract","解压"],["share","分享"],["delete","删除"]];
+function closeFileMenu(restoreFocus=false){
+  const target=menuTarget;menuTarget=null;const menu=$("file-menu");menu.hidden=true;menu.replaceChildren();
+  if(target){target.trigger.setAttribute("aria-expanded","false");if(restoreFocus&&target.trigger.isConnected&&!target.trigger.disabled)target.trigger.focus({preventScroll:true});}
+}
+function canRowAction(id,e){
+  if(blocked())return false;
+  const writable=!currentRoot()?.read_only;
+  if(id==="copy")return roots.some(r=>!r.read_only);
+  if(id==="download"||id==="share")return e.kind==="file";
+  if(id==="extract")return writable&&e.kind==="file"&&e.full.toLowerCase().endsWith(".zip");
+  return writable;
+}
+function showFileMenu(e,trigger,x,y){
+  if(blocked()||!trigger.isConnected)return;
+  if(menuTarget?.trigger===trigger&&x===undefined){closeFileMenu(true);return;}
+  closeFileMenu();
+  const c=context(),menu=$("file-menu"),rect=trigger.getBoundingClientRect();
+  menuTarget={trigger,c,e,scrollTop:$("file-region").scrollTop,scrollLeft:$("file-region").scrollLeft};trigger.setAttribute("aria-expanded","true");
+  const title=element("div",e.name,"file-menu-title");title.title=e.full;menu.append(title);
+  const actions=e.kind==="file"?[["download","下载"],...rowActions]:rowActions;
+  for(const [id,label] of actions){
+    if((id==="share"&&e.kind!=="file")||(id==="extract"&&!(e.kind==="file"&&e.full.toLowerCase().endsWith(".zip"))))continue;
+    const item=button(label,()=>{
+      if(!menuTarget||!sameContext(c)||!canRowAction(id,e)||!visible().some(v=>v.full===e.full)){closeFileMenu();return;}
+      closeFileMenu();
+      if(id==="download"){const a=element("a");a.href=api("download",e.full,{root:c.root});document.body.append(a);a.click();a.remove();return;}
+      selected=new Set([e.full]);render();$(id).click();
+    },id==="delete"?"danger":"");
+    item.dataset.action=id;item.setAttribute("role","menuitem");item.disabled=!canRowAction(id,e);menu.append(item);
+  }
+  menu.hidden=false;menu.style.left="0px";menu.style.top="0px";const w=menu.offsetWidth,h=menu.offsetHeight;
+  const left=x===undefined?rect.right-w:x,top=y===undefined?(rect.bottom+h+8<=innerHeight?rect.bottom+4:rect.top-h-4):y;
+  menu.style.left=Math.max(8,Math.min(left,innerWidth-w-8))+"px";
+  menu.style.top=Math.max(8,Math.min(top,innerHeight-h-8))+"px";
+  menu.querySelector("button:not(:disabled)")?.focus({preventScroll:true});
+}
+document.addEventListener("pointerdown",e=>{if(menuTarget&&!$("file-menu").contains(e.target)&&!menuTarget.trigger.contains(e.target))closeFileMenu();});
+document.addEventListener("keydown",e=>{
+  if(!menuTarget)return;
+  if(e.key==="Escape"){e.preventDefault();e.stopPropagation();closeFileMenu(true);return;}
+  if(e.key==="Tab"){closeFileMenu(true);return;}
+  if(["ArrowDown","ArrowUp","Home","End"].includes(e.key)){
+    e.preventDefault();const items=[...$("file-menu").querySelectorAll("button:not(:disabled)")];if(!items.length)return;
+    const i=items.indexOf(document.activeElement),n=items.length,next=e.key==="Home"?0:e.key==="End"?n-1:e.key==="ArrowDown"?(i+1+n)%n:(i<0?n-1:(i-1+n)%n);items[next].focus({preventScroll:true});
+  }
+},true);
+$("file-region").addEventListener("scroll",()=>{const r=$("file-region");if(menuTarget&&(r.scrollTop!==menuTarget.scrollTop||r.scrollLeft!==menuTarget.scrollLeft))closeFileMenu();});
+window.addEventListener("resize",()=>closeFileMenu());
 function selection(){
   const lock=blocked(),ro=lock||currentRoot()?.read_only,items=visible(),count=selected.size,single=items.find(e=>count===1&&selected.has(e.full));
+  if(lock&&menuTarget)closeFileMenu();
   for(const b of document.querySelectorAll("#roots button,#favorites button,#crumbs button"))b.disabled=busy;
   for(const id of ["mkdir","upload"])$(id).disabled=ro;
   for(const id of ["move","delete","archive"])$(id).disabled=ro||!count;
@@ -47,7 +99,7 @@ function selection(){
   $("logout").disabled=busy;$("settings").disabled=busy;$("shares").disabled=busy;
   $("file-count").textContent=items.length+" 个项目"+(searchResults?" · 递归搜索":"")+(currentRoot()?.read_only?" · 只读":"");
   $("file-region").setAttribute("aria-busy",String(loading||searching||busy));
-  for(const row of $("entries").rows){const check=row.querySelector("input");if(check){check.disabled=lock;row.classList.toggle("selected",check.checked);}const name=row.querySelector(".name");if(name)name.disabled=lock;}
+  for(const row of $("entries").rows){const check=row.querySelector("input");if(check){check.disabled=lock;row.classList.toggle("selected",check.checked);}const name=row.querySelector(".name");if(name)name.disabled=lock;const action=row.querySelector(".row-action");if(action)action.disabled=lock;}
   for(const b of document.querySelectorAll(".column-sort")){b.setAttribute("aria-pressed",String(b.dataset.sort===$("sort").value));b.textContent=({name:"名称",size:"大小",modified:"修改时间"})[b.dataset.sort]+(b.dataset.sort===$("sort").value?(sortDescending?" ↓":" ↑"):"");}
 }
 function emptyState(data){const state=$("empty-state");state.hidden=!!data.length&&ready&&!loading;let title="",detail="";
@@ -57,12 +109,15 @@ function emptyState(data){const state=$("empty-state");state.hidden=!!data.lengt
   else{title="此目录为空";detail=currentRoot()?.read_only?"此位置为只读。":"可以新建目录或上传文件。";}
   $("empty-title").textContent=title;$("empty-detail").textContent=detail;$("retry").hidden=!retryTarget||loading;state.hidden=state.hidden||(!me&&!loading);
 }
-function render(){const data=visible(),tbody=$("entries");tbody.replaceChildren();$("clear-search").hidden=!searchResults&&!searching;for(const e of data){
+function render(){closeFileMenu();const data=visible(),tbody=$("entries");tbody.replaceChildren();$("clear-search").hidden=!searchResults&&!searching;for(const e of data){
   const row=tbody.insertRow(),check=document.createElement("input");check.type="checkbox";check.setAttribute("aria-label","选择 "+e.name);check.checked=selected.has(e.full);check.onchange=()=>{if(blocked())return;check.checked?selected.add(e.full):selected.delete(e.full);selection();};row.insertCell().append(check);
   const cell=element("div",null,"file-cell"),kind=element("span",({directory:"目录",file:"文件",symlink:"链接",other:"其他"})[e.kind]||"其他","kind "+e.kind);kind.setAttribute("aria-hidden","true");cell.append(kind);
   if(e.kind==="directory"||e.kind==="file"){const b=button(e.name,()=>{if(!blocked())e.kind==="directory"?load(e.full):preview(e);},"name");b.title=e.full;cell.append(b);}else{const label=element("span",e.name,"file-label");label.title=e.full;cell.append(label);}
   row.insertCell().append(cell);row.insertCell().textContent=e.kind==="file"&&e.size!=null?size(e.size):"—";row.insertCell().textContent=e.modified==null?"—":new Date(e.modified*1000).toLocaleString();
-  const op=row.insertCell();if(e.kind==="file"){const a=element("a","下载");a.href=api("download",e.full);a.onclick=ev=>{if(blocked())ev.preventDefault();};op.append(a);}
+  const op=row.insertCell(),trigger=button("⋯",()=>showFileMenu(e,trigger),"row-action");
+  trigger.setAttribute("aria-label","操作 "+e.name);trigger.setAttribute("aria-haspopup","menu");trigger.setAttribute("aria-expanded","false");trigger.title="文件操作";op.append(trigger);
+  row.addEventListener("contextmenu",ev=>{if(blocked())return;ev.preventDefault();showFileMenu(e,trigger,ev.clientX,ev.clientY);});
+  row.addEventListener("keydown",ev=>{if(ev.key==="ContextMenu"||(ev.shiftKey&&ev.key==="F10")){if(blocked())return;ev.preventDefault();showFileMenu(e,trigger);}});
 }emptyState(data);selection();}
 function cancelSearch(){searchRequest?.abort();searchRequest=null;searching=false;}
 async function load(p,r=root){
