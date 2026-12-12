@@ -1,3 +1,4 @@
+mod auth;
 mod files;
 use axum::{
     Json, Router,
@@ -5,7 +6,7 @@ use axum::{
     extract::{Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{Html, IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use files::Store;
 use serde::Deserialize;
@@ -18,20 +19,78 @@ struct FileQuery {
     #[serde(default)]
     path: String,
 }
+#[derive(Clone)]
+struct AppState {
+    store: Arc<Store>,
+    auth: Arc<auth::Auth>,
+}
+#[derive(Deserialize)]
+struct Login {
+    password: String,
+}
+fn session(headers: &HeaderMap) -> &str {
+    headers
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            v.split(';')
+                .find_map(|c| c.trim().strip_prefix("filemint_session="))
+        })
+        .unwrap_or("")
+}
+async fn login(State(state): State<AppState>, Json(body): Json<Login>) -> Response {
+    match tokio::task::spawn_blocking(move || state.auth.login(&body.password)).await {
+        Ok(Ok(token)) => (
+            [(
+                header::SET_COOKIE,
+                format!(
+                    "filemint_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=43200"
+                ),
+            )],
+            StatusCode::NO_CONTENT,
+        )
+            .into_response(),
+        Ok(Err(code)) => StatusCode::from_u16(code)
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+            .into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+async fn logout(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    state.auth.logout(session(&headers));
+    (
+        [(
+            header::SET_COOKIE,
+            "filemint_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0",
+        )],
+        StatusCode::NO_CONTENT,
+    )
+}
+async fn mkdir(
+    State(state): State<AppState>,
+    Json(q): Json<FileQuery>,
+) -> Result<StatusCode, ApiError> {
+    tokio::task::spawn_blocking(move || state.store.mkdir(&q.path))
+        .await
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "worker failed"))?
+        .map_err(error)?;
+    Ok(StatusCode::CREATED)
+}
 type ApiError = (StatusCode, &'static str);
 fn error(e: io::Error) -> ApiError {
     match e.kind() {
         io::ErrorKind::InvalidInput => (StatusCode::BAD_REQUEST, "invalid path"),
         io::ErrorKind::NotFound => (StatusCode::NOT_FOUND, "not found"),
+        io::ErrorKind::AlreadyExists => (StatusCode::CONFLICT, "already exists"),
         io::ErrorKind::PermissionDenied => (StatusCode::FORBIDDEN, "access denied"),
         _ => (StatusCode::INTERNAL_SERVER_ERROR, "file operation failed"),
     }
 }
 async fn list(
-    State(store): State<Arc<Store>>,
+    State(state): State<AppState>,
     Query(q): Query<FileQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let entries = tokio::task::spawn_blocking(move || store.list(&q.path))
+    let entries = tokio::task::spawn_blocking(move || state.store.list(&q.path))
         .await
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "worker failed"))?
         .map_err(error)?;
@@ -67,12 +126,12 @@ fn attachment(path: &str) -> String {
     format!("attachment; filename*=UTF-8''{encoded}")
 }
 async fn download(
-    State(store): State<Arc<Store>>,
+    State(state): State<AppState>,
     Query(q): Query<FileQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let disposition = attachment(&q.path);
-    let (file, len) = tokio::task::spawn_blocking(move || store.open(&q.path))
+    let (file, len) = tokio::task::spawn_blocking(move || state.store.open(&q.path))
         .await
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "worker failed"))?
         .map_err(error)?;
@@ -118,7 +177,11 @@ async fn js() -> impl IntoResponse {
         include_str!("../web/app.js"),
     )
 }
-async fn local_only(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+async fn local_only(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
     // Development only: prevent DNS rebinding and cross-origin requests into an unauthenticated local server.
     let host = req
         .headers()
@@ -136,6 +199,23 @@ async fn local_only(req: axum::extract::Request, next: axum::middleware::Next) -
             .is_some_and(|v| v == "cross-site")
     {
         return StatusCode::FORBIDDEN.into_response();
+    }
+    if req.method() != axum::http::Method::GET && req.method() != axum::http::Method::HEAD {
+        let expected = format!("http://{host}");
+        if req
+            .headers()
+            .get(header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+            != Some(expected.as_str())
+        {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
+    if req.uri().path().starts_with("/api/")
+        && req.uri().path() != "/api/login"
+        && !state.auth.valid(session(req.headers()))
+    {
+        return StatusCode::UNAUTHORIZED.into_response();
     }
     let mut response = next.run(req).await;
     response.headers_mut().insert(
@@ -158,11 +238,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("FileMint {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
+        Some(a) if a == "--init-password" => {
+            let path = PathBuf::from(args.next().ok_or("--init-password requires a hash file")?);
+            if args.next().is_some() {
+                return Err("unexpected argument".into());
+            }
+            return auth::init(&path);
+        }
         Some(a) if a == "--root" => {
             PathBuf::from(args.next().ok_or("--root requires a directory")?)
         }
-        _ => return Err("usage: filemint --root DIRECTORY [PORT] (local development only)".into()),
+        _ => {
+            return Err("usage: filemint --root DIRECTORY HASH_FILE [PORT] (loopback only)".into());
+        }
     };
+    let hash_file = PathBuf::from(args.next().ok_or("password hash file required")?);
     let port = args
         .next()
         .map(|s| s.to_string_lossy().parse::<u16>())
@@ -171,7 +261,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.next().is_some() {
         return Err("unexpected argument".into());
     }
-    let store = Arc::new(Store::new(&root)?);
+    let state = AppState {
+        store: Arc::new(Store::new(&root)?),
+        auth: Arc::new(auth::Auth::new(&hash_file)?),
+    };
     let app = Router::new()
         .route("/", get(index))
         .route("/style.css", get(css))
@@ -179,13 +272,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/health", get(|| async { "ok" }))
         .route("/api/files", get(list))
         .route("/api/download", get(download))
-        .with_state(store)
-        .layer(axum::middleware::from_fn(local_only));
+        .route("/api/login", post(login))
+        .route("/api/logout", post(logout))
+        .route("/api/mkdir", post(mkdir))
+        .with_state(state.clone())
+        .layer(axum::middleware::from_fn_with_state(state, local_only));
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
-    eprintln!(
-        "FileMint development server: http://{}",
-        listener.local_addr()?
-    );
+    eprintln!("FileMint server: http://{}", listener.local_addr()?);
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;

@@ -96,6 +96,11 @@ impl Store {
         });
         Ok(result)
     }
+    pub fn mkdir(&self, path: &str) -> io::Result<()> {
+        let segments = parts(path)?;
+        let (name, parents) = segments.split_last().ok_or_else(invalid)?;
+        self.directory(parents)?.create_dir(name)
+    }
     pub fn open(&self, path: &str) -> io::Result<(std::fs::File, u64)> {
         let segments = parts(path)?;
         let (name, parents) = segments.split_last().ok_or_else(invalid)?;
@@ -154,5 +159,11 @@ mod tests {
             assert!(s.open(p).is_err());
         }
         assert!(s.list("outdir").is_err());
+        s.mkdir("dir/new").unwrap();
+        assert!(root.join("dir/new").is_dir());
+        assert!(s.mkdir("dir/new").is_err());
+        assert!(s.mkdir("outdir/new").is_err());
+        assert!(s.mkdir("../new").is_err());
+        assert!(!base.join("new").exists());
     }
 }

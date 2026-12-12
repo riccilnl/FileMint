@@ -4,7 +4,7 @@ Independent local filesystem manager. Rust + embedded Web UI; target: a single L
 
 ## Development baseline
 
-Run against a **temporary test directory only**: `cargo run -- --root /path/to/test-directory 8788`. Open http://127.0.0.1:8788. Explicit root, loopback-only, read-only browsing and streaming download. No production authentication yet. Do not reverse-proxy or expose this development version.
+Create an administrator password hash with `cargo run -- --init-password /path/to/private/admin.hash` (password via stdin, minimum 12 bytes). Run against an isolated test directory with `cargo run -- --root /path/to/test-directory /path/to/private/admin.hash 8788`. Open http://127.0.0.1:8788. Loopback-only, authenticated browsing, streaming download and directory creation. Do not expose this preview directly to the network.
 
 ## Build
 
