@@ -6,7 +6,10 @@ use sha2::{Digest, Sha256};
 use std::{
     io,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 fn random_id() -> io::Result<String> {
     let mut b = [0u8; 32];
@@ -84,6 +87,7 @@ pub struct Share {
 }
 pub struct Meta {
     db: Mutex<Connection>,
+    sharing: AtomicBool,
 }
 impl Meta {
     pub fn open(path: &Path) -> io::Result<Self> {
@@ -92,6 +96,8 @@ impl Meta {
 CREATE TABLE IF NOT EXISTS users(name TEXT PRIMARY KEY,hash TEXT NOT NULL,grants TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS favorites(owner TEXT NOT NULL,root TEXT NOT NULL,path TEXT NOT NULL,PRIMARY KEY(owner,root,path));
 CREATE TABLE IF NOT EXISTS shares(id TEXT PRIMARY KEY,owner TEXT NOT NULL,root TEXT NOT NULL,root_path TEXT NOT NULL,path TEXT NOT NULL,file_id TEXT NOT NULL,expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS feature_flags(name TEXT PRIMARY KEY,enabled INTEGER NOT NULL CHECK(enabled IN (0,1)));
+INSERT OR IGNORE INTO feature_flags VALUES('sharing',1);
 ").map_err(db_error)?;
         let version: u32 = db
             .pragma_query_value(None, "user_version", |r| r.get(0))
@@ -100,12 +106,47 @@ CREATE TABLE IF NOT EXISTS shares(id TEXT PRIMARY KEY,owner TEXT NOT NULL,root T
             db.pragma_update(None, "user_version", 1)
                 .map_err(db_error)?;
         }
-        Ok(Self { db: Mutex::new(db) })
+        let sharing = db
+            .query_row(
+                "SELECT enabled FROM feature_flags WHERE name='sharing'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(db_error)?;
+        Ok(Self {
+            db: Mutex::new(db),
+            sharing: AtomicBool::new(sharing),
+        })
     }
     fn db(&self) -> io::Result<std::sync::MutexGuard<'_, Connection>> {
         self.db
             .lock()
             .map_err(|_| io::Error::other("metadata lock"))
+    }
+    pub fn sharing_enabled(&self) -> bool {
+        self.sharing.load(Ordering::Acquire)
+    }
+    pub fn set_sharing(&self, enabled: bool) -> io::Result<()> {
+        // Serialize with share creation/revocation/lookup; publish state only after
+        // the SQLite write succeeds. Hold the guard until the flag is published.
+        let db = self.db()?;
+        db.execute(
+            "UPDATE feature_flags SET enabled=?1 WHERE name='sharing'",
+            [enabled],
+        )
+        .map_err(db_error)?;
+        self.sharing.store(enabled, Ordering::Release);
+        Ok(())
+    }
+    fn sharing_db(&self) -> io::Result<std::sync::MutexGuard<'_, Connection>> {
+        if !self.sharing_enabled() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let db = self.db()?;
+        if !self.sharing_enabled() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(db)
     }
     pub fn prune_expired(&self) -> io::Result<usize> {
         self.db()?
@@ -282,7 +323,7 @@ CREATE TABLE IF NOT EXISTS shares(id TEXT PRIMARY KEY,owner TEXT NOT NULL,root T
         }
         let token = random_id()?;
         let expires = now() + seconds;
-        self.db()?
+        self.sharing_db()?
             .execute(
                 "INSERT INTO shares VALUES(?1,?2,?3,?4,?5,?6,?7)",
                 params![
@@ -302,25 +343,29 @@ CREATE TABLE IF NOT EXISTS shares(id TEXT PRIMARY KEY,owner TEXT NOT NULL,root T
         if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Ok(None);
         }
-        self.db()?
-            .query_row(
-                "SELECT owner,root,root_path,path,file_id FROM shares WHERE id=?1 AND expires>?2",
-                params![digest(token), now()],
-                |r| {
-                    Ok(Share {
-                        owner: r.get(0)?,
-                        root: r.get(1)?,
-                        root_path: PathBuf::from(r.get::<_, String>(2)?),
-                        path: r.get(3)?,
-                        file_id: r.get(4)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(db_error)
+        let db = match self.sharing_db() {
+            Ok(db) => db,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        db.query_row(
+            "SELECT owner,root,root_path,path,file_id FROM shares WHERE id=?1 AND expires>?2",
+            params![digest(token), now()],
+            |r| {
+                Ok(Share {
+                    owner: r.get(0)?,
+                    root: r.get(1)?,
+                    root_path: PathBuf::from(r.get::<_, String>(2)?),
+                    path: r.get(3)?,
+                    file_id: r.get(4)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(db_error)
     }
     pub fn shares(&self, owner: &str) -> io::Result<Vec<ShareInfo>> {
-        let db = self.db()?;
+        let db = self.sharing_db()?;
         let mut stmt=db.prepare("SELECT id,root,path,expires FROM shares WHERE owner=?1 AND expires>?2 ORDER BY expires").map_err(db_error)?;
         let rows = stmt
             .query_map(params![owner, now()], |r| {
@@ -336,7 +381,7 @@ CREATE TABLE IF NOT EXISTS shares(id TEXT PRIMARY KEY,owner TEXT NOT NULL,root T
     }
     pub fn revoke_share(&self, owner: &str, id: &str) -> io::Result<()> {
         if self
-            .db()?
+            .sharing_db()?
             .execute(
                 "DELETE FROM shares WHERE owner=?1 AND id=?2",
                 params![owner, id],

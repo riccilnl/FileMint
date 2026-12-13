@@ -6,6 +6,26 @@ const basename=p=>p.split("/").pop();
 const parent=p=>p.split("/").slice(0,-1).join("/");
 const api=(name,p,extra={})=>"/api/"+name+"?"+new URLSearchParams({root,path:p,...extra});
 const currentRoot=()=>roots.find(x=>x.id===root);
+const sharingEnabled=()=>me?.sharing_enabled===true;
+let capabilityEpoch=0;
+function applySharing(enabled){
+  if(!me)return;
+  const changed=me.sharing_enabled!==enabled;me.sharing_enabled=enabled;
+  if(changed)closeFileMenu();
+  if(!enabled){
+    if($("shares-dialog").open)$("shares-dialog").close();
+    if($("preview-dialog").open&&$("preview-body").querySelector(".share-url"))$("preview-dialog").close();
+  }
+  selection();
+}
+async function refreshSharing(){
+  if(!me)return;
+  const epoch=session,serial=++capabilityEpoch;
+  try{const user=await getJSON("/api/me");if(epoch===session&&serial===capabilityEpoch&&me)applySharing(user.sharing_enabled===true);}
+  catch(e){if(epoch===session&&serial===capabilityEpoch&&me)applySharing(false);}
+}
+document.addEventListener("visibilitychange",()=>{if(!document.hidden)refreshSharing();});
+
 const blocked=()=>busy||loading||searching||!ready||!me;
 const context=()=>({root,path,session,view});
 const sameContext=c=>c.session===session&&c.view===view&&c.root===root&&c.path===path;
@@ -54,7 +74,8 @@ function canRowAction(id,e){
   if(blocked())return false;
   const writable=!currentRoot()?.read_only;
   if(id==="copy")return roots.some(r=>!r.read_only);
-  if(id==="download"||id==="share")return e.kind==="file";
+  if(id==="download")return e.kind==="file";
+  if(id==="share")return sharingEnabled()&&e.kind==="file";
   if(id==="extract")return writable&&e.kind==="file"&&e.full.toLowerCase().endsWith(".zip");
   return writable;
 }
@@ -67,7 +88,7 @@ function showFileMenu(e,trigger,x,y){
   const title=element("div",e.name,"file-menu-title");title.title=e.full;menu.append(title);
   const actions=e.kind==="file"?[["download","下载"],...rowActions]:rowActions;
   for(const [id,label] of actions){
-    if((id==="share"&&e.kind!=="file")||(id==="extract"&&!(e.kind==="file"&&e.full.toLowerCase().endsWith(".zip"))))continue;
+    if((id==="share"&&(!sharingEnabled()||e.kind!=="file"))||(id==="extract"&&!(e.kind==="file"&&e.full.toLowerCase().endsWith(".zip"))))continue;
     const item=button(label,()=>{
       if(!menuTarget||!sameContext(c)||!canRowAction(id,e)||!displayedByPath.has(e.full)){closeFileMenu();return;}
       closeFileMenu();
@@ -101,7 +122,8 @@ function selection(){
   for(const id of ["mkdir","upload"])$(id).disabled=ro;
   for(const id of ["move","delete","archive"])$(id).disabled=ro||!count;
   $("copy").disabled=lock||!count||!roots.some(r=>!r.read_only);
-  $("share").disabled=lock||single?.kind!=="file";
+  $("share").hidden=!sharingEnabled();$("shares").hidden=!sharingEnabled();
+  $("share").disabled=lock||!sharingEnabled()||single?.kind!=="file";
   $("extract").disabled=ro||single?.kind!=="file"||!single.full.toLowerCase().endsWith(".zip");
   $("rename").disabled=ro||!single;
   $("favorite").disabled=lock||!currentRoot();
@@ -186,7 +208,7 @@ async function load(p,r=root){
   finally{if(request===controller&&epoch===session){loading=false;crumbs();renderRoots();renderFavorites();render();}}
 }
 $("retry").onclick=()=>{if(!busy&&retryTarget)load(retryTarget.path,retryTarget.root);};
-async function start(){const epoch=session;try{const user=await getJSON("/api/me");if(epoch!==session)return;me=user;$("settings").hidden=!me.admin;$("account-name").textContent=me.name;
+async function start(){const epoch=session;try{const user=await getJSON("/api/me");if(epoch!==session)return;capabilityEpoch++;me=user;applySharing(user.sharing_enabled===true);$("settings").hidden=!me.admin;$("account-name").textContent=me.name;
   const available=await getJSON("/api/roots");if(epoch!==session)return;roots=available;const next=roots.some(x=>x.id===root)?root:roots[0]?.id;const p=next===root?path:"";ready=false;selected.clear();entries=[];searchResults=null;renderRoots();crumbs();render();
   await refreshFavorites();if(epoch!==session)return;if(!next){message("没有可访问的位置");return;}await load(p,next);
 }catch(e){if(epoch===session)message(e.message);}}
@@ -253,7 +275,7 @@ for(const operation of ["copy","move"]){$(operation).onclick=async()=>{const c=c
 $("delete").onclick=async()=>{const c=context(),items=[...selected].map(p=>({path:p}));if(items.length&&await confirmAction("永久删除 "+items.length+" 项","目录内所有文件将一并删除，无法撤销。"))perform("delete",items,c);};
 $("deep-search").onclick=async()=>{const q=$("search").value.trim();if(!q||busy||loading||!ready)return;cancelSearch();const controller=new AbortController(),c=context();searchRequest=controller;searching=true;selected.clear();searchResults=null;message("正在递归搜索…");render();try{const data=await getJSON(api("search",c.path,{q,root:c.root}),{signal:controller.signal});if(searchRequest!==controller||!sameContext(c)||$("search").value.trim()!==q)return;searchResults=data.map(x=>({name:x.path,full:x.path,kind:x.kind}));message("递归搜索最多显示 500 条");}catch(e){if(searchRequest===controller&&e.name!=="AbortError")message(e.message);}finally{if(searchRequest===controller){searchRequest=null;searching=false;render();}}};
 $("clear-search").onclick=()=>{if(!busy){cancelSearch();searchResults=null;selected.clear();$("search").value="";message("");render();}};
-$("refresh").onclick=()=>{if(!busy){const t=retryTarget||{root,path};load(t.path,t.root);}};
+$("refresh").onclick=()=>{if(!busy){refreshSharing();const t=retryTarget||{root,path};load(t.path,t.root);}};
 $("search").oninput=()=>{if(busy||loading)return;cancelSearch();selected.clear();searchResults=null;message("");render();};
 $("sort").onchange=()=>{sortDescending=$("sort").value!=="name";render();};for(const b of document.querySelectorAll(".column-sort"))b.onclick=()=>{if($("sort").value===b.dataset.sort)sortDescending=!sortDescending;else{$("sort").value=b.dataset.sort;sortDescending=b.dataset.sort!=="name";}render();};
 $("select-all").onchange=e=>{if(blocked())return;updateSelected(new Set(e.target.checked?displayedByPath.keys():[]));};
@@ -298,14 +320,14 @@ async function editText(e,c,token){
 $("favorite").onclick=async()=>{if(blocked())return;const c=context(),on=!favorites.some(f=>f.root===c.root&&f.path===c.path);busy=true;selection();try{await checkedPost("favorites",{root:c.root,path:c.path,on});await refreshFavorites();if(c.session===session)message(on?"已收藏":"已取消收藏");}catch(e){if(c.session===session)message(e.message);}finally{if(c.session===session){busy=false;selection();}}};
 $("archive").onclick=async()=>{const c=context(),paths=[...selected],name=await ask("压缩选中项目","ZIP 文件名","archive.zip","",validName);if(name==null)return;task(async()=>{await checkedPost("archive",{root:c.root,paths,target:join(c.path,name.toLowerCase().endsWith(".zip")?name:name+".zip")});return "压缩完成";},c);};
 $("extract").onclick=async()=>{const c=context(),source=[...selected][0];if(!source)return;const name=await ask("解压 ZIP","新目录名称",basename(source).replace(/\.zip$/i,""),"",validName);if(name==null)return;task(async()=>{await checkedPost("extract",{root:c.root,path:source,target:join(c.path,name)});return "解压完成";},c);};
-$("share").onclick=async()=>{const c=context(),source=[...selected][0];if(!source)return;const hours=await ask("分享文件","有效期（小时）","24","1–168 小时",v=>Number.isInteger(Number(v))&&Number(v)>=1&&Number(v)<=168);if(hours==null||blocked()||!sameContext(c))return;busy=true;selection();
-  try{const r=await checkedPost("shares",{root:c.root,path:source,seconds:Number(hours)*3600}),x=await r.json();if(c.session!==session)return;
+$("share").onclick=async()=>{if(!sharingEnabled())return;const c=context(),source=[...selected][0];if(!source)return;const hours=await ask("分享文件","有效期（小时）","24","1–168 小时",v=>Number.isInteger(Number(v))&&Number(v)>=1&&Number(v)<=168);if(hours==null||!sharingEnabled()||blocked()||!sameContext(c))return;busy=true;selection();
+  try{const r=await checkedPost("shares",{root:c.root,path:source,seconds:Number(hours)*3600}),x=await r.json();if(c.session!==session||!sharingEnabled())return;
     const d=$("preview-dialog"),body=$("preview-body");editor=null;previewEpoch++;$("preview-title").textContent="分享链接";body.replaceChildren();const input=element("input");input.readOnly=true;input.value=new URL(x.url,location.origin).href;input.className="share-url";const status=element("p");body.append(element("p","链接仅显示一次，可在分享管理中撤销。"),input,button("复制链接",async()=>{try{if(navigator.clipboard)await navigator.clipboard.writeText(input.value);else{input.select();if(!document.execCommand("copy"))throw Error("copy");}status.textContent="已复制";}catch{input.select();status.textContent="请手动复制已选链接。";}},"primary"),status);d.showModal();
   }catch(e){if(c.session===session)message(e.message);}finally{if(c.session===session){busy=false;selection();}}
 };
 let sharesEpoch=0;
 async function loadShares(){const token=++sharesEpoch,box=$("shares-content");box.replaceChildren(element("p","正在读取…"));try{const data=await getJSON("/api/shares");if(token!==sharesEpoch||!$("shares-dialog").open)return;box.replaceChildren();if(!data.length)box.append(element("p","暂无有效分享"));for(const x of data){const row=element("div",null,"setting-row"),info=element("div");info.append(element("strong",x.path),element("p",x.root+" · "+new Date(x.expires*1000).toLocaleString()));const revoke=button("撤销",async()=>{revoke.disabled=true;try{await checkedPost("shares/revoke",{id:x.id});if(token===sharesEpoch)await loadShares();}catch(e){if(token===sharesEpoch)row.append(element("p",e.message,"error"));}finally{revoke.disabled=false;}},"danger");row.append(info,revoke);box.append(row);}}catch(e){if(token===sharesEpoch)box.replaceChildren(element("p",e.message),button("重试",loadShares));}}
-$("shares").onclick=()=>{drawer(false);if(!$("shares-dialog").open){$("shares-dialog").showModal();loadShares();}};
+$("shares").onclick=()=>{if(!sharingEnabled())return;drawer(false);if(!$("shares-dialog").open){$("shares-dialog").showModal();loadShares();}};
 $("shares-close").onclick=()=>$("shares-dialog").close();$("shares-dialog").addEventListener("close",()=>sharesEpoch++);
 function labeled(form,label,input){const l=element("label",label);l.append(input);form.append(l);return input;}
 function field(value="",type="text"){const x=element("input");x.type=type;x.value=value;return x;}
@@ -331,11 +353,30 @@ async function usersSettings(){const {token,box}=settingsTab("settings-users");t
   };
   box.append(element("p","admin · 内置管理员"));for(const u of data){const row=element("div",null,"setting-row"),info=element("div");info.append(element("strong",u.name),element("p",u.grants.map(g=>g.root+(g.read_only?"（只读）":"")).join("、")||"无文件权限"));row.append(info,button("编辑",()=>edit(u)),button("删除",async()=>{if(!await confirmAction("删除账户","该账户的分享和收藏也将删除。"))return;settingsWrite(token,()=>checkedPost("settings/users/delete",{id:u.name}),usersSettings);},"danger"));box.append(row);}box.append(button("添加账户",()=>edit(),"primary"));
 }catch(e){if(settingsOpen(token))setStatus(e.message);}}
+async function featuresSettings(){
+  const {token,box}=settingsTab("settings-features");
+  try{
+    const data=await getJSON("/api/settings/features");if(!settingsOpen(token))return;
+    const row=element("div",null,"setting-row"),info=element("div");
+    info.append(element("strong","文件分享"),element("p",data.sharing_enabled?"已启用 · 允许创建及访问分享链接":"已关闭 · 已有链接暂不可访问"));
+    const toggle=button(data.sharing_enabled?"关闭":"启用",async()=>{
+      const enabled=!data.sharing_enabled;
+      if(!enabled&&!await confirmAction("关闭文件分享","已有分享链接将暂停访问，未过期记录会保留。重新启用后恢复；正在传输的下载不会强制中断。"))return;
+      settingsWrite(token,async()=>{
+        const epoch=session;++capabilityEpoch;
+        const response=await checkedPost("settings/features",{sharing_enabled:enabled}),saved=await response.json();
+        if(epoch===session){++capabilityEpoch;applySharing(saved.sharing_enabled===true);}
+      },featuresSettings);
+    },data.sharing_enabled?"danger":"primary");
+    toggle.id="sharing-toggle";
+    row.append(info,toggle);box.replaceChildren(row,element("p","关闭只影响分享，不影响文件管理、上传下载或 WebDAV。有效期照常计算。"));
+  }catch(e){if(settingsOpen(token))setStatus(e.message);}
+}
 async function updateSettings(){const {token,box}=settingsTab("settings-update");try{const u=await getJSON("/api/update");if(!settingsOpen(token))return;box.replaceChildren(element("h3","FileMint "+u.version),element("p",u.enabled?"签名更新已启用。":"签名发布公钥或恢复组件尚未配置，在线更新未启用。"));if(u.pending)box.append(element("p","已验证候选："+u.pending));
   const stage=button("检查并下载更新",()=>settingsWrite(token,()=>checkedPost("update/stage",{}),updateSettings),"primary");stage.disabled=!u.enabled||u.trial;box.append(stage);
   if(u.pending){const apply=button("应用更新",async()=>{if(!await confirmAction("应用更新","应用已验证更新并重启服务；若健康检查失败，将恢复上一版。"))return;settingsWrite(token,()=>checkedPost("update/apply",{}),()=>{setStatus("正在重启，请稍后刷新页面。");apply.disabled=true;});},"primary");box.append(apply);}
 }catch(e){if(settingsOpen(token))setStatus(e.message);}}
 $("settings").onclick=()=>{drawer(false);if(!$("settings-dialog").open){$("settings-dialog").showModal();rootsSettings();}};
 $("settings-close").onclick=()=>{if(!settingsBusy)$("settings-dialog").close();};$("settings-dialog").addEventListener("cancel",e=>{if(settingsBusy)e.preventDefault();});$("settings-dialog").addEventListener("close",()=>settingsEpoch++);
-$("settings-roots").onclick=rootsSettings;$("settings-users").onclick=usersSettings;$("settings-update").onclick=updateSettings;
+$("settings-roots").onclick=rootsSettings;$("settings-users").onclick=usersSettings;$("settings-features").onclick=featuresSettings;$("settings-update").onclick=updateSettings;
 start();

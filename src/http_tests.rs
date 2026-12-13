@@ -298,6 +298,120 @@ async fn authenticated_file_api() {
     );
     let shares = call(&app, Method::GET, "/api/shares", empty(), s, origin).await;
     let shares: serde_json::Value = serde_json::from_slice(&shares.2).unwrap();
+    let setting = |enabled| json_body(serde_json::json!({"sharing_enabled":enabled}));
+    assert_eq!(
+        call(
+            &app,
+            Method::POST,
+            "/api/settings/features",
+            setting(false),
+            None,
+            origin
+        )
+        .await
+        .0,
+        401
+    );
+    assert_eq!(
+        call(
+            &app,
+            Method::POST,
+            "/api/settings/features",
+            setting(false),
+            s,
+            "http://wrong.example"
+        )
+        .await
+        .0,
+        403
+    );
+    assert_eq!(
+        call(
+            &app,
+            Method::POST,
+            "/api/settings/features",
+            setting(false),
+            s,
+            origin
+        )
+        .await
+        .0,
+        200
+    );
+    let identity = call(&app, Method::GET, "/api/me", empty(), s, origin).await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&identity.2).unwrap()["sharing_enabled"],
+        false
+    );
+    for method in [Method::GET, Method::HEAD] {
+        assert_eq!(call(&app, method, url, empty(), None, origin).await.0, 404);
+    }
+    assert_eq!(
+        call(&app, Method::GET, "/api/shares", empty(), s, origin)
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        call(
+            &app,
+            Method::POST,
+            "/api/shares",
+            json_body(serde_json::json!({"root":"local","path":"docs/a.txt","seconds":3600})),
+            s,
+            origin
+        )
+        .await
+        .0,
+        403
+    );
+    assert_eq!(
+        call(
+            &app,
+            Method::POST,
+            "/api/shares/revoke",
+            json_body(serde_json::json!({"id":shares[0]["id"]})),
+            s,
+            origin
+        )
+        .await
+        .0,
+        403
+    );
+    assert_eq!(
+        call(&app, Method::GET, "/api/files", empty(), s, origin)
+            .await
+            .0,
+        200
+    );
+    // Reopen the same DB as a restarted server would.
+    let reopened = meta::Meta::open(&base.join("meta.db")).unwrap();
+    assert!(!reopened.sharing_enabled());
+    assert!(reopened.shares("admin").is_err());
+    drop(reopened);
+    assert_eq!(
+        call(
+            &app,
+            Method::POST,
+            "/api/settings/features",
+            setting(true),
+            s,
+            origin
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        call(&app, Method::GET, url, empty(), None, origin).await.2,
+        b"edited"
+    );
+    assert!(
+        meta::Meta::open(&base.join("meta.db"))
+            .unwrap()
+            .sharing_enabled()
+    );
+
     assert_eq!(
         call(
             &app,
@@ -449,6 +563,32 @@ async fn authenticated_file_api() {
         .split(';')
         .next()
         .unwrap();
+    assert_eq!(
+        call(
+            &app,
+            Method::GET,
+            "/api/settings/features",
+            empty(),
+            Some(read_cookie),
+            origin
+        )
+        .await
+        .0,
+        403
+    );
+    assert_eq!(
+        call(
+            &app,
+            Method::POST,
+            "/api/settings/features",
+            setting(false),
+            Some(read_cookie),
+            origin
+        )
+        .await
+        .0,
+        403
+    );
     assert_eq!(
         call(
             &app,

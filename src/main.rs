@@ -160,8 +160,39 @@ async fn roots(
 ) -> Result<Json<Vec<roots::RootInfo>>, ApiError> {
     Ok(Json(blocking(move || state.roots.list_for(&who)).await?))
 }
-async fn whoami(Extension(who): Extension<meta::Identity>) -> Json<serde_json::Value> {
-    Json(serde_json::json!({"name":who.name,"admin":who.is_admin()}))
+async fn whoami(
+    State(state): State<AppState>,
+    Extension(who): Extension<meta::Identity>,
+) -> Json<serde_json::Value> {
+    Json(
+        serde_json::json!({"name":who.name,"admin":who.is_admin(),"sharing_enabled":state.meta.sharing_enabled()}),
+    )
+}
+#[derive(serde::Serialize, Deserialize)]
+struct Features {
+    sharing_enabled: bool,
+}
+async fn features(
+    State(state): State<AppState>,
+    Extension(who): Extension<meta::Identity>,
+) -> Result<Json<Features>, ApiError> {
+    admin(&who)?;
+    Ok(Json(Features {
+        sharing_enabled: state.meta.sharing_enabled(),
+    }))
+}
+async fn features_save(
+    State(state): State<AppState>,
+    Extension(who): Extension<meta::Identity>,
+    Json(q): Json<Features>,
+) -> Result<Json<Features>, ApiError> {
+    admin(&who)?;
+    blocking(move || {
+        state.meta.set_sharing(q.sharing_enabled)?;
+        Ok(q)
+    })
+    .await
+    .map(Json)
 }
 async fn root_configs(
     State(state): State<AppState>,
@@ -729,6 +760,9 @@ async fn share_create(
     Extension(who): Extension<meta::Identity>,
     Json(q): Json<ShareInput>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    if !state.meta.sharing_enabled() {
+        return Err((StatusCode::FORBIDDEN, "sharing disabled"));
+    }
     if q.location.root.is_empty() {
         return Err((StatusCode::NOT_FOUND, "root not found"));
     }
@@ -762,6 +796,10 @@ async fn shared_file(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let missing = (StatusCode::NOT_FOUND, "share unavailable");
+    if !state.meta.sharing_enabled() {
+        return Err(missing);
+    }
+    let meta = state.meta.clone();
     let (file, len, name) = worker(move || -> Result<_, ApiError> {
         let share = state
             .meta
@@ -785,6 +823,9 @@ async fn shared_file(
         Ok((file, len, name))
     })
     .await??;
+    if !meta.sharing_enabled() {
+        return Err(missing);
+    }
     stream_file(file, len, None, name, headers).await
 }
 async fn index() -> Html<&'static str> {
@@ -977,6 +1018,7 @@ fn router(state: AppState) -> Router {
         .route("/api/files", get(list))
         .route("/api/roots", get(roots))
         .route("/api/me", get(whoami))
+        .route("/api/settings/features", get(features).post(features_save))
         .route("/api/settings/roots", get(root_configs).post(root_save))
         .route("/api/settings/roots/delete", post(root_delete))
         .route("/api/settings/users", get(users).post(user_save))
