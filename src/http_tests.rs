@@ -54,6 +54,7 @@ async fn authenticated_file_api() {
         upgrading: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         trial_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         dav: Arc::new(dav::Dav::new()),
+        thumbs: Arc::new(thumbs::Thumbs::new(None)),
     };
     let app = router(state);
     let origin = "http://127.0.0.1:8788";
@@ -102,6 +103,85 @@ async fn authenticated_file_api() {
         .next()
         .unwrap();
     let s = Some(cookie);
+    // Thumbnail route must use the same root/session protections as download.
+    image::RgbImage::from_pixel(800, 400, image::Rgb([80, 120, 40]))
+        .save(root.join("fixture.png"))
+        .unwrap();
+    assert_eq!(
+        call(
+            &app,
+            Method::GET,
+            "/api/thumbnail?root=local&path=fixture.png",
+            empty(),
+            None,
+            origin
+        )
+        .await
+        .0,
+        401
+    );
+    let response = call(
+        &app,
+        Method::GET,
+        "/api/thumbnail?root=local&path=fixture.png",
+        empty(),
+        s,
+        origin,
+    )
+    .await;
+    assert_eq!(response.0, 200);
+    assert_eq!(response.1["content-type"], "image/jpeg");
+    assert_eq!(response.1["cache-control"], "no-store");
+    let image = image::load_from_memory_with_format(&response.2, image::ImageFormat::Jpeg).unwrap();
+    assert_eq!((image.width(), image.height()), (320, 160));
+    let original = call(
+        &app,
+        Method::GET,
+        "/api/download?root=local&path=fixture.png&preview=true",
+        empty(),
+        s,
+        origin,
+    )
+    .await;
+    assert_eq!(original.0, 200);
+    assert_eq!(original.1["content-type"], "image/png");
+    let original_image =
+        image::load_from_memory_with_format(&original.2, image::ImageFormat::Png).unwrap();
+    assert_eq!(
+        (original_image.width(), original_image.height()),
+        (800, 400)
+    );
+
+    std::os::unix::fs::symlink(root.join("fixture.png"), root.join("link.png")).unwrap();
+    assert_eq!(
+        call(
+            &app,
+            Method::GET,
+            "/api/thumbnail?root=local&path=link.png",
+            empty(),
+            s,
+            origin
+        )
+        .await
+        .0,
+        403
+    );
+    assert_eq!(
+        call(
+            &app,
+            Method::GET,
+            "/api/thumbnail?root=local&path=../fixture.png",
+            empty(),
+            s,
+            origin
+        )
+        .await
+        .0,
+        400
+    );
+    std::fs::remove_file(root.join("link.png")).unwrap();
+    std::fs::remove_file(root.join("fixture.png")).unwrap();
+
     assert_eq!(
         call(
             &app,

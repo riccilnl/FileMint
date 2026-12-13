@@ -173,10 +173,10 @@ impl Roots {
             .read()
             .map_err(|_| io::Error::other("root lock"))?
             .clone();
-        if let Some((old, _)) = next.get(&item.id) {
-            if old.path != item.path.canonicalize()? {
-                return Err(io::ErrorKind::AlreadyExists.into());
-            }
+        if let Some((old, _)) = next.get(&item.id)
+            && old.path != item.path.canonicalize()?
+        {
+            return Err(io::ErrorKind::AlreadyExists.into());
         }
         let item = normalize(item, &next, &self.protected)?;
         next.insert(item.0.id.clone(), item);

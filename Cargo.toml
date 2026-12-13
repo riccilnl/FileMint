@@ -1,8 +1,8 @@
 [package]
 name = "filemint"
-version = "0.4.5"
+version = "0.4.6"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 publish = false
 
 [dependencies]
@@ -17,6 +17,7 @@ sha2 = "0.10"
 base64 = "0.22"
 percent-encoding = "2"
 httpdate = "1"
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "webp", "bmp"] }
 roxmltree = "0.20"
 ed25519-dalek = "2.2"
 semver = "1"

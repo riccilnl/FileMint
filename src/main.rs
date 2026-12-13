@@ -4,6 +4,7 @@ mod db;
 mod files;
 mod meta;
 mod roots;
+mod thumbs;
 mod transfers;
 mod update;
 mod uploads;
@@ -47,6 +48,7 @@ struct AppState {
     upgrading: Arc<std::sync::atomic::AtomicBool>,
     trial_active: Arc<std::sync::atomic::AtomicBool>,
     dav: Arc<dav::Dav>,
+    thumbs: Arc<thumbs::Thumbs>,
 }
 #[derive(Deserialize)]
 struct Login {
@@ -644,6 +646,7 @@ fn preview_mime(path: &str) -> Option<&'static str> {
             "gif" => "image/gif",
             "webp" => "image/webp",
             "avif" => "image/avif",
+            "bmp" => "image/bmp",
             "mp4" | "m4v" => "video/mp4",
             "webm" => "video/webm",
             "mp3" => "audio/mpeg",
@@ -670,6 +673,35 @@ fn attachment(path: &str) -> String {
         }
     }
     format!("attachment; filename*=UTF-8''{encoded}")
+}
+async fn thumbnail(
+    Extension(who): Extension<meta::Identity>,
+    State(state): State<AppState>,
+    Query(q): Query<FileQuery>,
+) -> Result<Response, ApiError> {
+    let format = thumbs::format(&q.path)
+        .ok_or((StatusCode::UNSUPPORTED_MEDIA_TYPE, "thumbnail unavailable"))?;
+    let store = access(&state, &who, &q.root, false)?;
+    let permit = state
+        .thumbs
+        .gate
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| (StatusCode::TOO_MANY_REQUESTS, "thumbnail busy"))?;
+    let data = blocking(move || {
+        let _permit = permit;
+        let (file, _) = store.open(&q.path)?;
+        state.thumbs.get(file, format)
+    })
+    .await?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "image/jpeg"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        data,
+    )
+        .into_response())
 }
 async fn download(
     Extension(who): Extension<meta::Identity>,
@@ -982,7 +1014,7 @@ async fn local_only(
     response.headers_mut().insert(
         header::CONTENT_SECURITY_POLICY,
         header::HeaderValue::from_static(
-            "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+            "default-src 'self'; img-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
         ),
     );
     response
@@ -1049,6 +1081,7 @@ fn router(state: AppState) -> Router {
         )
         .route("/api/search", get(search))
         .route("/api/download", get(download))
+        .route("/api/thumbnail", get(thumbnail))
         .route("/api/login", post(login))
         .route("/api/setup", get(setup_status).post(setup))
         .route("/api/logout", post(logout))
@@ -1160,6 +1193,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let (shutdown, _) = tokio::sync::watch::channel(false);
     let upgrading = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Only cache on disk when the config directory is disjoint from the managed
+    // default root. Roots already protect that directory from other root grants.
+    let config_dir = config.canonicalize()?;
+    let managed = root.canonicalize()?;
+    let cache = (!managed.starts_with(&config_dir) && !config_dir.starts_with(&managed))
+        .then(|| config_dir.join("thumbnail-cache-v1"));
     let updater = update::Updater::new(base, config);
     let trial_active = Arc::new(std::sync::atomic::AtomicBool::new(updater.is_trial()));
     let state = AppState {
@@ -1171,6 +1210,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         shutdown: shutdown.clone(),
         upgrading: upgrading.clone(),
         dav: Arc::new(dav::Dav::new()),
+        thumbs: Arc::new(thumbs::Thumbs::new(cache)),
         roots: Arc::new(Roots::load(&root, &hash_file.with_file_name("roots.json"))?),
         auth: Arc::new(auth::Auth::new(&hash_file)?),
         meta: Arc::new(meta::Meta::open(&hash_file.with_file_name("filemint.db"))?),

@@ -34,7 +34,7 @@ const sleep = ms => new Promise(r=>setTimeout(r,ms));
       if(x==="/api/batch"){const data=r.request().postDataJSON();writes.push(data);return out(data.items.map(i=>({path:i.path,status:200,message:"ok"})));}
       if(x==="/api/settings/roots"){await sleep(500);return out([{id:"local",label:"Local",path:"/fixture",read_only:false}]);}
       if(x==="/api/settings/users")return out([]);
-      if(x==="/api/update")return out({version:"0.4.5",enabled:false});
+      if(x==="/api/update")return out({version:"0.4.6",enabled:false});
       if(x==="/api/download")return r.fulfill({body:"fixture"});
       if(x==="/api/text")return out({text:"fixture",revision:"test"});
       return out([]);
@@ -67,7 +67,7 @@ const sleep = ms => new Promise(r=>setTimeout(r,ms));
     await location("Local").click();await row().waitFor();await waitReady();
     await page.locator("#search").fill("old");await page.locator("#deep-search").click();await page.locator("#search").fill("new");await sleep(750);assert.equal(await page.getByRole("button",{name:"old-search-result.txt"}).count(),0);assert.equal(await page.locator("#search").inputValue(),"new");
     await page.locator("#search").fill("");await row().waitFor();
-    await page.locator("#settings").click();await page.locator("#settings-update").click();await page.getByText("FileMint 0.4.5",{exact:true}).waitFor();await sleep(600);assert.equal(await page.getByRole("button",{name:"添加位置",exact:true}).count(),0);assert(await page.getByRole("button",{name:"检查并下载更新"}).isDisabled());await page.locator("#settings-close").click();
+    await page.locator("#settings").click();await page.locator("#settings-update").click();await page.getByText("FileMint 0.4.6",{exact:true}).waitFor();await sleep(600);assert.equal(await page.getByRole("button",{name:"添加位置",exact:true}).count(),0);assert(await page.getByRole("button",{name:"检查并下载更新"}).isDisabled());await page.locator("#settings-close").click();
     await page.getByRole("button",{name:"操作 same.txt",exact:true}).click();assert(await page.getByRole("menuitem",{name:"重命名",exact:true}).isEnabled());await page.keyboard.press("Escape");assert(await page.locator("#file-menu").isHidden());assert(!(await pick().isChecked()));await pick().check();
     const rowIdentity=await row().elementHandle();
     await page.locator("#select-all").check();

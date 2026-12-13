@@ -875,10 +875,10 @@ fn search_dir(
                 },
             });
         }
-        if meta.is_dir() {
-            if let Ok(child) = open_directory(dir, &name) {
-                search_dir(&child, &full, query, out, budget, depth + 1)?;
-            }
+        if meta.is_dir()
+            && let Ok(child) = open_directory(dir, &name)
+        {
+            search_dir(&child, &full, query, out, budget, depth + 1)?;
         }
     }
     Ok(())
