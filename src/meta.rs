@@ -1,3 +1,4 @@
+use crate::db::{error as db_error, now};
 use crate::{auth, roots::Roots};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -6,17 +7,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::Mutex,
-    time::{SystemTime, UNIX_EPOCH},
 };
-fn db_error(e: impl std::fmt::Display) -> io::Error {
-    io::Error::other(e.to_string())
-}
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
 fn random_id() -> io::Result<String> {
     let mut b = [0u8; 32];
     getrandom::fill(&mut b).map_err(|_| io::Error::other("random unavailable"))?;
@@ -96,18 +87,30 @@ pub struct Meta {
 }
 impl Meta {
     pub fn open(path: &Path) -> io::Result<Self> {
-        let db = Connection::open(path).map_err(db_error)?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
+        let db = crate::db::open(path)?;
+        db.execute_batch("
 CREATE TABLE IF NOT EXISTS users(name TEXT PRIMARY KEY,hash TEXT NOT NULL,grants TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS favorites(owner TEXT NOT NULL,root TEXT NOT NULL,path TEXT NOT NULL,PRIMARY KEY(owner,root,path));
 CREATE TABLE IF NOT EXISTS shares(id TEXT PRIMARY KEY,owner TEXT NOT NULL,root TEXT NOT NULL,root_path TEXT NOT NULL,path TEXT NOT NULL,file_id TEXT NOT NULL,expires INTEGER NOT NULL);
-PRAGMA user_version=1;").map_err(db_error)?;
+").map_err(db_error)?;
+        let version: u32 = db
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .map_err(db_error)?;
+        if version == 0 {
+            db.pragma_update(None, "user_version", 1)
+                .map_err(db_error)?;
+        }
         Ok(Self { db: Mutex::new(db) })
     }
     fn db(&self) -> io::Result<std::sync::MutexGuard<'_, Connection>> {
         self.db
             .lock()
             .map_err(|_| io::Error::other("metadata lock"))
+    }
+    pub fn prune_expired(&self) -> io::Result<usize> {
+        self.db()?
+            .execute("DELETE FROM shares WHERE expires<=?1", [now()])
+            .map_err(db_error)
     }
     pub fn credentials(&self, name: &str) -> io::Result<Option<String>> {
         self.db()?
@@ -163,7 +166,7 @@ PRAGMA user_version=1;").map_err(db_error)?;
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let configs = roots.configs();
+        let configs = roots.configs()?;
         let mut grants = Vec::new();
         for g in input.grants {
             let r = configs
@@ -344,5 +347,47 @@ PRAGMA user_version=1;").map_err(db_error)?;
             return Err(io::ErrorKind::NotFound.into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn expiration_and_version_are_preserved() {
+        let path = std::env::temp_dir().join(format!(
+            "filemint-meta-maintenance-{}.db",
+            std::process::id()
+        ));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _guard = Cleanup(path.clone());
+        let m = Meta::open(&path).unwrap();
+        {
+            let db = m.db().unwrap();
+            db.pragma_update(None, "user_version", 7).unwrap();
+            for (id, expiration) in [("expired", now() - 1), ("valid", now() + 3600)] {
+                db.execute(
+                    "INSERT INTO shares VALUES(?1,'admin','local','/fixture','a','id',?2)",
+                    params![id, expiration],
+                )
+                .unwrap();
+            }
+        }
+        drop(m);
+        let m = Meta::open(&path).unwrap();
+        assert_eq!(
+            m.db()
+                .unwrap()
+                .pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
+                .unwrap(),
+            7
+        );
+        assert_eq!(m.prune_expired().unwrap(), 1);
+        assert_eq!(m.shares("admin").unwrap().len(), 1);
     }
 }

@@ -1,5 +1,6 @@
 mod auth;
 mod dav;
+mod db;
 mod files;
 mod meta;
 mod roots;
@@ -44,6 +45,7 @@ struct AppState {
     update: Arc<update::Updater>,
     shutdown: tokio::sync::watch::Sender<bool>,
     upgrading: Arc<std::sync::atomic::AtomicBool>,
+    trial_active: Arc<std::sync::atomic::AtomicBool>,
     dav: Arc<dav::Dav>,
 }
 #[derive(Deserialize)]
@@ -73,7 +75,7 @@ async fn login(
     let secure = state.origin.as_ref().is_some_and(|o| {
         headers.get(header::HOST).and_then(|h| h.to_str().ok()) == o.strip_prefix("https://")
     });
-    match tokio::task::spawn_blocking(move || {
+    match worker(move || {
         if body.username == "admin" {
             state.auth.login(&body.password)
         } else {
@@ -106,11 +108,11 @@ async fn login(
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
-async fn setup_status(State(state): State<AppState>) -> Json<bool> {
-    Json(state.auth.needs_setup())
+async fn setup_status(State(state): State<AppState>) -> Result<Json<bool>, ApiError> {
+    Ok(Json(worker(move || state.auth.needs_setup()).await?))
 }
 async fn setup(State(state): State<AppState>, Json(body): Json<Login>) -> Response {
-    match tokio::task::spawn_blocking(move || state.auth.setup(&body.password)).await {
+    match worker(move || state.auth.setup(&body.password)).await {
         Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
         Ok(Err(code)) => StatusCode::from_u16(code)
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
@@ -134,10 +136,7 @@ async fn mkdir(
     Json(q): Json<FileQuery>,
 ) -> Result<StatusCode, ApiError> {
     let store = access(&state, &who, &q.root, true)?;
-    tokio::task::spawn_blocking(move || store.mkdir(&q.path))
-        .await
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "worker failed"))?
-        .map_err(error)?;
+    blocking(move || store.mkdir(&q.path)).await?;
     Ok(StatusCode::CREATED)
 }
 fn access(
@@ -158,8 +157,8 @@ fn admin(who: &meta::Identity) -> Result<(), ApiError> {
 async fn roots(
     State(state): State<AppState>,
     Extension(who): Extension<meta::Identity>,
-) -> Json<Vec<roots::RootInfo>> {
-    Json(state.roots.list_for(&who))
+) -> Result<Json<Vec<roots::RootInfo>>, ApiError> {
+    Ok(Json(blocking(move || state.roots.list_for(&who)).await?))
 }
 async fn whoami(Extension(who): Extension<meta::Identity>) -> Json<serde_json::Value> {
     Json(serde_json::json!({"name":who.name,"admin":who.is_admin()}))
@@ -169,7 +168,7 @@ async fn root_configs(
     Extension(who): Extension<meta::Identity>,
 ) -> Result<Json<Vec<roots::RootConfig>>, ApiError> {
     admin(&who)?;
-    Ok(Json(state.roots.configs()))
+    Ok(Json(blocking(move || state.roots.configs()).await?))
 }
 async fn root_save(
     State(state): State<AppState>,
@@ -177,7 +176,7 @@ async fn root_save(
     Json(q): Json<roots::RootConfig>,
 ) -> Result<StatusCode, ApiError> {
     admin(&who)?;
-    state.roots.upsert(q).map_err(error)?;
+    blocking(move || state.roots.upsert(q)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 #[derive(Deserialize)]
@@ -190,20 +189,26 @@ async fn root_delete(
     Json(q): Json<Id>,
 ) -> Result<StatusCode, ApiError> {
     admin(&who)?;
-    if state
-        .transfers
-        .pending()
-        .map_err(error)?
-        .iter()
-        .any(|r| r.root == q.id || r.target_root == q.id)
-    {
-        return Err((StatusCode::CONFLICT, "pending move recovery"));
-    }
-    if q.id == "local" {
-        return Err((StatusCode::FORBIDDEN, "default root cannot be removed"));
-    }
-    state.meta.revoke_root(&q.id).map_err(error)?;
-    state.roots.remove(&q.id).map_err(error)?;
+    worker(move || {
+        state.transfers.with_root_change(|| {
+            if state
+                .transfers
+                .pending()
+                .map_err(error)?
+                .iter()
+                .any(|r| r.root == q.id || r.target_root == q.id)
+            {
+                return Err((StatusCode::CONFLICT, "pending move recovery"));
+            }
+            if q.id == "local" {
+                return Err((StatusCode::FORBIDDEN, "default root cannot be removed"));
+            }
+            state.meta.revoke_root(&q.id).map_err(error)?;
+            state.roots.remove(&q.id).map_err(error)?;
+            Ok(())
+        })
+    })
+    .await??;
     Ok(StatusCode::NO_CONTENT)
 }
 async fn users(
@@ -211,7 +216,7 @@ async fn users(
     Extension(who): Extension<meta::Identity>,
 ) -> Result<Json<Vec<meta::UserInfo>>, ApiError> {
     admin(&who)?;
-    Ok(Json(state.meta.users().map_err(error)?))
+    Ok(Json(blocking(move || state.meta.users()).await?))
 }
 async fn user_save(
     State(state): State<AppState>,
@@ -220,14 +225,12 @@ async fn user_save(
 ) -> Result<StatusCode, ApiError> {
     admin(&who)?;
     let name = q.name.clone();
-    tokio::task::spawn_blocking(move || {
+    blocking(move || {
         state.meta.upsert_user(q, &state.roots)?;
         state.auth.revoke_user(&name);
         Ok::<_, io::Error>(())
     })
-    .await
-    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "worker failed"))?
-    .map_err(error)?;
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 async fn user_delete(
@@ -236,8 +239,12 @@ async fn user_delete(
     Json(q): Json<Id>,
 ) -> Result<StatusCode, ApiError> {
     admin(&who)?;
-    state.meta.delete_user(&q.id).map_err(error)?;
-    state.auth.revoke_user(&q.id);
+    blocking(move || {
+        state.meta.delete_user(&q.id)?;
+        state.auth.revoke_user(&q.id);
+        Ok(())
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 async fn favorites(
@@ -245,13 +252,15 @@ async fn favorites(
     Extension(who): Extension<meta::Identity>,
 ) -> Result<Json<Vec<meta::Location>>, ApiError> {
     Ok(Json(
-        state
-            .meta
-            .favorites(&who.name)
-            .map_err(error)?
-            .into_iter()
-            .filter(|l| state.roots.get_for(&who, &l.root, false).is_ok())
-            .collect(),
+        blocking(move || {
+            Ok(state
+                .meta
+                .favorites(&who.name)?
+                .into_iter()
+                .filter(|l| state.roots.get_for(&who, &l.root, false).is_ok())
+                .collect())
+        })
+        .await?,
     ))
 }
 #[derive(Deserialize)]
@@ -265,18 +274,14 @@ async fn favorite(
     Extension(who): Extension<meta::Identity>,
     Json(q): Json<FavoriteInput>,
 ) -> Result<StatusCode, ApiError> {
-    let store = access(&state, &who, &q.location.root, false)?;
-    if q.on {
-        let path = q.location.path.clone();
-        tokio::task::spawn_blocking(move || store.check_directory(&path))
-            .await
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "worker failed"))?
-            .map_err(error)?;
-    }
-    state
-        .meta
-        .favorite(&who.name, &q.location, q.on)
-        .map_err(error)?;
+    blocking(move || {
+        let store = state.roots.get_for(&who, &q.location.root, false)?;
+        if q.on {
+            store.check_directory(&q.location.path)?;
+        }
+        state.meta.favorite(&who.name, &q.location, q.on)
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 async fn text_read(
@@ -285,12 +290,7 @@ async fn text_read(
     Query(q): Query<FileQuery>,
 ) -> Result<Json<files::TextDocument>, ApiError> {
     let store = access(&state, &who, &q.root, false)?;
-    Ok(Json(
-        tokio::task::spawn_blocking(move || store.read_text(&q.path))
-            .await
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "worker failed"))?
-            .map_err(error)?,
-    ))
+    Ok(Json(blocking(move || store.read_text(&q.path)).await?))
 }
 #[derive(Deserialize)]
 struct TextSave {
@@ -305,10 +305,7 @@ async fn text_save(
     Json(q): Json<TextSave>,
 ) -> Result<StatusCode, ApiError> {
     let store = access(&state, &who, &q.root, true)?;
-    tokio::task::spawn_blocking(move || store.save_text(&q.path, &q.revision, &q.text))
-        .await
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "worker failed"))?
-        .map_err(error)?;
+    blocking(move || store.save_text(&q.path, &q.revision, &q.text)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 #[derive(Deserialize)]
@@ -354,7 +351,7 @@ async fn batch(
             true,
         )?
     };
-    let result = tokio::task::spawn_blocking(move || {
+    let result = worker(move || {
         q.items
             .into_iter()
             .map(|item| {
@@ -383,22 +380,31 @@ async fn batch(
             })
             .collect()
     })
-    .await
-    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "worker failed"))?;
+    .await?;
     Ok(Json(result))
 }
 async fn upload(
     Extension(who): Extension<meta::Identity>,
     State(state): State<AppState>,
     Query(q): Query<FileQuery>,
-    mut body: Body,
+    body: Body,
 ) -> Result<StatusCode, ApiError> {
     let store = access(&state, &who, &q.root, true)?;
-    let (stage, name) = tokio::task::spawn_blocking(move || store.upload_stage(&q.path))
-        .await
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "worker failed"))?
-        .map_err(error)?;
-    let mut file = tokio::fs::File::from_std(stage.writer().map_err(error)?);
+    receive_to_stage(store, q.path, body).await?;
+    Ok(StatusCode::CREATED)
+}
+async fn receive_to_stage(
+    store: Arc<files::Store>,
+    path: String,
+    mut body: Body,
+) -> Result<(), ApiError> {
+    let (stage, name, writer) = blocking(move || {
+        let (stage, name) = store.upload_stage(&path)?;
+        let writer = stage.writer()?;
+        Ok((stage, name, writer))
+    })
+    .await?;
+    let mut file = tokio::fs::File::from_std(writer);
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|_| (StatusCode::BAD_REQUEST, "upload interrupted"))?;
         if let Ok(data) = frame.into_data() {
@@ -407,11 +413,8 @@ async fn upload(
     }
     file.flush().await.map_err(error)?;
     drop(file);
-    tokio::task::spawn_blocking(move || stage.publish(&name))
-        .await
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "worker failed"))?
-        .map_err(error)?;
-    Ok(StatusCode::CREATED)
+    blocking(move || stage.publish(&name)).await?;
+    Ok(())
 }
 #[derive(Deserialize)]
 struct SearchQuery {
@@ -427,12 +430,7 @@ async fn search(
     Query(q): Query<SearchQuery>,
 ) -> Result<Json<Vec<files::SearchHit>>, ApiError> {
     let store = access(&state, &who, &q.root, false)?;
-    Ok(Json(
-        tokio::task::spawn_blocking(move || store.search(&q.path, &q.q))
-            .await
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "worker failed"))?
-            .map_err(error)?,
-    ))
+    Ok(Json(blocking(move || store.search(&q.path, &q.q)).await?))
 }
 #[derive(Deserialize)]
 struct ArchiveInput {
@@ -446,10 +444,7 @@ async fn archive(
     Json(q): Json<ArchiveInput>,
 ) -> Result<StatusCode, ApiError> {
     let store = access(&state, &who, &q.root, true)?;
-    tokio::task::spawn_blocking(move || store.archive(&q.paths, &q.target))
-        .await
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "worker failed"))?
-        .map_err(error)?;
+    blocking(move || store.archive(&q.paths, &q.target)).await?;
     Ok(StatusCode::CREATED)
 }
 #[derive(Deserialize)]
@@ -464,10 +459,7 @@ async fn extract_zip(
     Json(q): Json<ExtractInput>,
 ) -> Result<StatusCode, ApiError> {
     let store = access(&state, &who, &q.root, true)?;
-    tokio::task::spawn_blocking(move || store.extract(&q.path, &q.target))
-        .await
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "worker failed"))?
-        .map_err(error)?;
+    blocking(move || store.extract(&q.path, &q.target)).await?;
     Ok(StatusCode::CREATED)
 }
 async fn resume_start(
@@ -476,10 +468,7 @@ async fn resume_start(
     Json(q): Json<uploads::Start>,
 ) -> Result<Json<uploads::Progress>, ApiError> {
     Ok(Json(
-        tokio::task::spawn_blocking(move || state.uploads.start(&who, &state.roots, q))
-            .await
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "worker failed"))?
-            .map_err(error)?,
+        blocking(move || state.uploads.start(&who, &state.roots, q)).await?,
     ))
 }
 async fn resume_status(
@@ -488,10 +477,7 @@ async fn resume_status(
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<Json<uploads::Progress>, ApiError> {
     Ok(Json(
-        tokio::task::spawn_blocking(move || state.uploads.status(&who, &state.roots, &id))
-            .await
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "worker failed"))?
-            .map_err(error)?,
+        blocking(move || state.uploads.status(&who, &state.roots, &id)).await?,
     ))
 }
 #[derive(Deserialize)]
@@ -506,14 +492,12 @@ async fn resume_append(
     data: axum::body::Bytes,
 ) -> Result<Json<uploads::Progress>, ApiError> {
     Ok(Json(
-        tokio::task::spawn_blocking(move || {
+        blocking(move || {
             state
                 .uploads
                 .append(&who, &state.roots, &id, q.offset, &data)
         })
-        .await
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "worker failed"))?
-        .map_err(error)?,
+        .await?,
     ))
 }
 async fn resume_cancel(
@@ -521,10 +505,7 @@ async fn resume_cancel(
     Extension(who): Extension<meta::Identity>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    tokio::task::spawn_blocking(move || state.uploads.cancel(&who, &state.roots, &id))
-        .await
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "worker failed"))?
-        .map_err(error)?;
+    blocking(move || state.uploads.cancel(&who, &state.roots, &id)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 async fn update_status(
@@ -532,19 +513,14 @@ async fn update_status(
     Extension(who): Extension<meta::Identity>,
 ) -> Result<Json<update::Status>, ApiError> {
     admin(&who)?;
-    Ok(Json(state.update.status()))
+    Ok(Json(worker(move || state.update.status()).await?))
 }
 async fn update_stage(
     State(state): State<AppState>,
     Extension(who): Extension<meta::Identity>,
 ) -> Result<Json<update::Manifest>, ApiError> {
     admin(&who)?;
-    Ok(Json(
-        tokio::task::spawn_blocking(move || state.update.stage_online())
-            .await
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "worker failed"))?
-            .map_err(error)?,
-    ))
+    Ok(Json(blocking(move || state.update.stage_online()).await?))
 }
 async fn update_apply(
     State(state): State<AppState>,
@@ -552,10 +528,7 @@ async fn update_apply(
 ) -> Result<StatusCode, ApiError> {
     admin(&who)?;
     let updater = state.update.clone();
-    tokio::task::spawn_blocking(move || updater.request_apply())
-        .await
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "worker failed"))?
-        .map_err(error)?;
+    blocking(move || updater.request_apply()).await?;
     state
         .upgrading
         .store(true, std::sync::atomic::Ordering::Release);
@@ -571,7 +544,7 @@ async fn pending_moves(
     Extension(who): Extension<meta::Identity>,
 ) -> Result<Json<Vec<transfers::Recovery>>, ApiError> {
     admin(&who)?;
-    Ok(Json(state.transfers.pending().map_err(error)?))
+    Ok(Json(blocking(move || state.transfers.pending()).await?))
 }
 async fn recover_moves(
     State(state): State<AppState>,
@@ -579,13 +552,20 @@ async fn recover_moves(
 ) -> Result<Json<Vec<transfers::Recovery>>, ApiError> {
     admin(&who)?;
     Ok(Json(
-        tokio::task::spawn_blocking(move || state.transfers.recover(&state.roots))
-            .await
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "worker failed"))?
-            .map_err(error)?,
+        blocking(move || state.transfers.recover(&state.roots)).await?,
     ))
 }
 type ApiError = (StatusCode, &'static str);
+async fn worker<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "worker failed"))
+}
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> Result<T, ApiError> {
+    worker(f).await?.map_err(error)
+}
 fn error(e: io::Error) -> ApiError {
     if matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) {
         return (StatusCode::FORBIDDEN, "invalid directory");
@@ -605,10 +585,7 @@ async fn list(
     Query(q): Query<FileQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let store = access(&state, &who, &q.root, false)?;
-    let entries = tokio::task::spawn_blocking(move || store.list(&q.path))
-        .await
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "worker failed"))?
-        .map_err(error)?;
+    let entries = blocking(move || store.list(&q.path)).await?;
     Ok(Json(entries))
 }
 fn range(value: &str, len: u64) -> Option<(u64, u64)> {
@@ -683,10 +660,7 @@ async fn download(
         attachment(&q.path)
     };
     let store = access(&state, &who, &q.root, false)?;
-    let (file, len) = tokio::task::spawn_blocking(move || store.open(&q.path))
-        .await
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "worker failed"))?
-        .map_err(error)?;
+    let (file, len) = blocking(move || store.open(&q.path)).await?;
     stream_file(file, len, mime, disposition, headers).await
 }
 async fn stream_file(
@@ -748,7 +722,7 @@ async fn shares(
     State(state): State<AppState>,
     Extension(who): Extension<meta::Identity>,
 ) -> Result<Json<Vec<meta::ShareInfo>>, ApiError> {
-    Ok(Json(state.meta.shares(&who.name).map_err(error)?))
+    Ok(Json(blocking(move || state.meta.shares(&who.name)).await?))
 }
 async fn share_create(
     State(state): State<AppState>,
@@ -758,25 +732,18 @@ async fn share_create(
     if q.location.root.is_empty() {
         return Err((StatusCode::NOT_FOUND, "root not found"));
     }
-    let (root, store) = state
-        .roots
-        .get_for_config(&who, &q.location.root, false)
-        .map_err(error)?;
-    let path = q.location.path.clone();
-    let (file, _) = tokio::task::spawn_blocking(move || store.open(&path))
-        .await
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "worker failed"))?
-        .map_err(error)?;
-    let (key, expires) = state
-        .meta
-        .share(
+    let (key, expires) = blocking(move || {
+        let (root, store) = state.roots.get_for_config(&who, &q.location.root, false)?;
+        let (file, _) = store.open(&q.location.path)?;
+        state.meta.share(
             &who.name,
             &q.location,
             &root.path,
-            &file_identity(&file).map_err(error)?,
+            &file_identity(&file)?,
             q.seconds,
         )
-        .map_err(error)?;
+    })
+    .await?;
     Ok(Json(
         serde_json::json!({"url":format!("/s/{key}"),"expires":expires}),
     ))
@@ -786,7 +753,7 @@ async fn share_revoke(
     Extension(who): Extension<meta::Identity>,
     Json(q): Json<Id>,
 ) -> Result<StatusCode, ApiError> {
-    state.meta.revoke_share(&who.name, &q.id).map_err(error)?;
+    blocking(move || state.meta.revoke_share(&who.name, &q.id)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 async fn shared_file(
@@ -795,29 +762,29 @@ async fn shared_file(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let missing = (StatusCode::NOT_FOUND, "share unavailable");
-    let share = state
-        .meta
-        .resolve_share(&key)
-        .map_err(error)?
-        .ok_or(missing)?;
-    let who = state
-        .meta
-        .identity(&share.owner)
-        .map_err(error)?
-        .ok_or(missing)?;
-    let store = state
-        .roots
-        .get_bound_for(&who, &share.root, &share.root_path, false)
-        .map_err(|_| missing)?;
-    let name = attachment(&share.path);
-    let path = share.path.clone();
-    let (file, len) = tokio::task::spawn_blocking(move || store.open(&path))
-        .await
-        .map_err(|_| missing)?
-        .map_err(|_| missing)?;
-    if file_identity(&file).map_err(|_| missing)? != share.file_id {
-        return Err(missing);
-    }
+    let (file, len, name) = worker(move || -> Result<_, ApiError> {
+        let share = state
+            .meta
+            .resolve_share(&key)
+            .map_err(error)?
+            .ok_or(missing)?;
+        let who = state
+            .meta
+            .identity(&share.owner)
+            .map_err(error)?
+            .ok_or(missing)?;
+        let store = state
+            .roots
+            .get_bound_for(&who, &share.root, &share.root_path, false)
+            .map_err(|_| missing)?;
+        let name = attachment(&share.path);
+        let (file, len) = store.open(&share.path).map_err(|_| missing)?;
+        if file_identity(&file).map_err(|_| missing)? != share.file_id {
+            return Err(missing);
+        }
+        Ok((file, len, name))
+    })
+    .await??;
     stream_file(file, len, None, name, headers).await
 }
 async fn index() -> Html<&'static str> {
@@ -905,8 +872,21 @@ async fn local_only(
     if local && peer.is_some_and(|ip| !ip.is_loopback()) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if (state.update.is_trial() || state.upgrading.load(std::sync::atomic::Ordering::Acquire))
-        && !matches!(req.uri().path(), "/health" | "/version")
+    if !matches!(req.uri().path(), "/health" | "/version")
+        && (state.upgrading.load(std::sync::atomic::Ordering::Acquire)
+            || (state
+                .trial_active
+                .load(std::sync::atomic::Ordering::Acquire)
+                && {
+                    let update = state.update.clone();
+                    let trial = worker(move || update.is_trial()).await.unwrap_or(true);
+                    if !trial {
+                        state
+                            .trial_active
+                            .store(false, std::sync::atomic::Ordering::Release);
+                    }
+                    trial
+                }))
     {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
@@ -942,8 +922,14 @@ async fn local_only(
         let Some(name) = state.auth.principal(session(req.headers())) else {
             return StatusCode::UNAUTHORIZED.into_response();
         };
-        let Ok(Some(identity)) = state.meta.identity(&name) else {
-            return StatusCode::UNAUTHORIZED.into_response();
+        let identity = if name == "admin" {
+            meta::Identity::admin()
+        } else {
+            let meta = state.meta.clone();
+            let Ok(Some(identity)) = blocking(move || meta.identity(&name)).await else {
+                return StatusCode::UNAUTHORIZED.into_response();
+            };
+            identity
         };
         req.extensions_mut().insert(identity);
     }
@@ -1132,11 +1118,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let (shutdown, _) = tokio::sync::watch::channel(false);
     let upgrading = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let updater = update::Updater::new(base, config);
+    let trial_active = Arc::new(std::sync::atomic::AtomicBool::new(updater.is_trial()));
     let state = AppState {
         origin,
         proxy_peer,
         lan,
-        update: Arc::new(update::Updater::new(base, config)),
+        update: Arc::new(updater),
+        trial_active,
         shutdown: shutdown.clone(),
         upgrading: upgrading.clone(),
         dav: Arc::new(dav::Dav::new()),
@@ -1154,6 +1143,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !pending.is_empty() {
         eprintln!("{} interrupted moves need operator recovery", pending.len());
     }
+    // Cleanup only terminal records; never remove a managed file or an unfinished receipt.
+    let maintenance_meta = state.meta.clone();
+    let maintenance_uploads = state.uploads.clone();
+    let mut maintenance_stop = shutdown.subscribe();
+    let maintenance_update = state.update.clone();
+    let maintenance = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(24 * 3600));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = maintenance_stop.changed() => break,
+                _ = tick.tick() => {
+                    let meta = maintenance_meta.clone();
+                    let uploads = maintenance_uploads.clone();
+                    let update = maintenance_update.clone();
+                    match blocking(move || { if !update.is_trial() { meta.prune_expired()?; uploads.prune_completed()?; } Ok(()) }).await {
+                        Ok(()) => {},
+                        Err(_) => eprintln!("FileMint metadata maintenance failed"),
+                    }
+                }
+            }
+        }
+    });
     let app = router(state);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     let extra = if let Some(ip) = proxy.or(lan.map(|cfg| std::net::IpAddr::V4(cfg.address))) {
@@ -1190,6 +1202,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         serve(listener, app, shutdown.subscribe()).await?;
     }
+    let _ = maintenance.await;
     if upgrading.load(std::sync::atomic::Ordering::Acquire) {
         return Err("verified update requested".into());
     }

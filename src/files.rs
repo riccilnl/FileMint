@@ -27,6 +27,30 @@ pub struct Entry {
     pub modified: Option<u64>,
     pub etag: String,
 }
+impl Entry {
+    fn from_metadata(name: String, meta: &cap_std::fs::Metadata) -> Self {
+        let kind = if meta.is_dir() {
+            "directory"
+        } else if meta.is_file() {
+            "file"
+        } else if meta.file_type().is_symlink() {
+            "symlink"
+        } else {
+            "other"
+        };
+        Self {
+            name,
+            kind,
+            size: meta.len(),
+            etag: etag(meta),
+            modified: meta
+                .modified()
+                .ok()
+                .and_then(|t| t.into_std().duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs()),
+        }
+    }
+}
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "invalid relative path")
 }
@@ -64,39 +88,16 @@ impl Store {
     }
     pub fn stat(&self, path: &str) -> io::Result<Entry> {
         if path.is_empty() {
-            let meta = self.root.dir_metadata()?;
-            return Ok(Entry {
-                name: String::new(),
-                kind: "directory",
-                size: 0,
-                etag: etag(&meta),
-                modified: meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.into_std().duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs()),
-            });
+            let mut entry = Entry::from_metadata(String::new(), &self.root.dir_metadata()?);
+            entry.size = 0;
+            return Ok(entry);
         }
         let (dir, name) = self.parent(path)?;
-        let m = dir.symlink_metadata(&name)?;
-        let kind = if m.is_dir() {
-            "directory"
-        } else if m.is_file() {
-            "file"
-        } else {
+        let entry = Entry::from_metadata(name.clone(), &dir.symlink_metadata(&name)?);
+        if !matches!(entry.kind, "file" | "directory") {
             return Err(io::ErrorKind::PermissionDenied.into());
-        };
-        Ok(Entry {
-            name,
-            kind,
-            size: m.len(),
-            etag: etag(&m),
-            modified: m
-                .modified()
-                .ok()
-                .and_then(|t| t.into_std().duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs()),
-        })
+        }
+        Ok(entry)
     }
     pub fn list(&self, path: &str) -> io::Result<Vec<Entry>> {
         let dir = self.directory(&parts(path)?)?;
@@ -114,26 +115,7 @@ impl Store {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
             };
-            let kind = if meta.is_dir() {
-                "directory"
-            } else if meta.is_file() {
-                "file"
-            } else if meta.file_type().is_symlink() {
-                "symlink"
-            } else {
-                "other"
-            };
-            result.push(Entry {
-                name,
-                kind,
-                size: meta.len(),
-                etag: etag(&meta),
-                modified: meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.into_std().duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs()),
-            });
+            result.push(Entry::from_metadata(name, &meta));
         }
         result.sort_unstable_by(|a, b| {
             (a.kind != "directory", &a.name).cmp(&(b.kind != "directory", &b.name))
@@ -544,9 +526,9 @@ fn revision(bytes: &[u8]) -> String {
 fn copy_object(src: &Dir, sname: &str, dst: Dir, dname: &str) -> io::Result<()> {
     let meta = src.symlink_metadata(sname)?;
     if meta.is_file() {
-        let mut input = open_regular(src, sname)?;
-        let mut stage = Stage::new(dst)?;
-        io::copy(&mut input, &mut stage.file)?;
+        let mut input = open_regular(src, sname)?.into_std();
+        let stage = Stage::new(dst)?;
+        io::copy(&mut input, &mut stage.writer()?)?;
         stage
             .file
             .set_permissions(cap_std::fs::Permissions::from_std(
@@ -829,10 +811,10 @@ fn copy_dir(src: &Dir, dst: &Dir, depth: usize) -> io::Result<()> {
                 depth + 1,
             )?;
         } else if meta.is_file() {
-            let mut input = open_regular(src, &name)?;
+            let mut input = open_regular(src, &name)?.into_std();
             let mut opts = OpenOptions::new();
             opts.write(true).create_new(true).mode(0o600);
-            let mut out = dst.open_with(&name, &opts)?;
+            let mut out = dst.open_with(&name, &opts)?.into_std();
             io::copy(&mut input, &mut out)?;
             out.sync_all()?;
         } else {

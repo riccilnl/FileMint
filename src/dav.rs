@@ -1,5 +1,5 @@
 use crate::{
-    AppState, access, error,
+    AppState, access,
     files::{Entry, Store},
     meta::Identity,
     stream_file,
@@ -11,7 +11,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use http_body_util::BodyExt;
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use sha2::{Digest, Sha256};
 use std::{
@@ -19,7 +18,6 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant, UNIX_EPOCH},
 };
-use tokio::io::AsyncWriteExt;
 pub struct Dav {
     cache: Mutex<HashMap<String, (String, String, Instant)>>,
     gate: Arc<tokio::sync::Semaphore>,
@@ -51,7 +49,13 @@ impl Dav {
         let stored = if user == "admin" {
             String::new()
         } else {
-            state.meta.credentials(user).ok()??
+            {
+                let meta = state.meta.clone();
+                let user = user.to_owned();
+                crate::blocking(move || meta.credentials(&user))
+                    .await
+                    .ok()??
+            }
         };
         let key = format!("{:x}", Sha256::digest(value.as_bytes()));
         let marker = format!("{:x}", Sha256::digest(stored.as_bytes()));
@@ -77,7 +81,7 @@ impl Dav {
             let name = user.to_owned();
             let password = pass.to_owned();
             let hash = stored;
-            let verified = tokio::task::spawn_blocking(move || {
+            let verified = crate::worker(move || {
                 if name == "admin" {
                     auth.verify_admin(&password)
                 } else {
@@ -97,7 +101,11 @@ impl Dav {
             }
             cache.insert(key, (user.to_owned(), marker, Instant::now()));
         }
-        state.meta.identity(user).ok()?
+        {
+            let meta = state.meta.clone();
+            let user = user.to_owned();
+            crate::blocking(move || meta.identity(&user)).await.ok()?
+        }
     }
 }
 fn parse_path(raw: &str) -> Option<(String, String)> {
@@ -316,7 +324,7 @@ async fn propfind(
         .await
         .map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, "propfind body"))?;
     let (requested, names_only) = parse_properties(&data).map_err(|s| (s, "invalid XML"))?;
-    let result = tokio::task::spawn_blocking(move || -> std::io::Result<String> {
+    let result = crate::blocking(move || -> std::io::Result<String> {
         let stat = store.stat(&path)?;
         let mut out = String::from(
             "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">",
@@ -338,29 +346,11 @@ async fn propfind(
         out.push_str("</D:multistatus>");
         Ok(out)
     })
-    .await
-    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "worker failed"))?
-    .map_err(error)?;
+    .await?;
     Ok(xml(StatusCode::MULTI_STATUS, result))
 }
-async fn put(store: Arc<Store>, path: String, mut body: Body) -> Result<Response, crate::ApiError> {
-    let (stage, name) = tokio::task::spawn_blocking(move || store.upload_stage(&path))
-        .await
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "worker failed"))?
-        .map_err(error)?;
-    let mut file = tokio::fs::File::from_std(stage.writer().map_err(error)?);
-    while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|_| (StatusCode::BAD_REQUEST, "upload interrupted"))?;
-        if let Ok(data) = frame.into_data() {
-            file.write_all(&data).await.map_err(error)?;
-        }
-    }
-    file.flush().await.map_err(error)?;
-    drop(file);
-    tokio::task::spawn_blocking(move || stage.publish(&name))
-        .await
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "worker failed"))?
-        .map_err(error)?;
+async fn put(store: Arc<Store>, path: String, body: Body) -> Result<Response, crate::ApiError> {
+    crate::receive_to_stage(store, path, body).await?;
     Ok(StatusCode::CREATED.into_response())
 }
 async fn dispatch(
@@ -394,10 +384,7 @@ async fn dispatch(
         "PROPFIND" => propfind(store, root, path, parts.headers, body).await,
         "GET" | "HEAD" => {
             let name = crate::attachment(&path);
-            let (file, len) = tokio::task::spawn_blocking(move || store.open(&path))
-                .await
-                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "worker failed"))?
-                .map_err(error)?;
+            let (file, len) = crate::blocking(move || store.open(&path)).await?;
             let mut res = stream_file(file, len, None, name, parts.headers).await?;
             if method == "HEAD" {
                 *res.body_mut() = Body::empty();
@@ -416,16 +403,14 @@ async fn dispatch(
                 return Err((StatusCode::UNSUPPORTED_MEDIA_TYPE, "MKCOL body unsupported"));
             }
 
-            tokio::task::spawn_blocking(move || {
+            crate::blocking(move || {
                 if mkdir {
                     store.mkdir(&path)
                 } else {
                     store.remove(&path)
                 }
             })
-            .await
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "worker failed"))?
-            .map_err(error)?;
+            .await?;
             Ok(if mkdir {
                 StatusCode::CREATED
             } else {
@@ -462,7 +447,7 @@ async fn dispatch(
                 return Err((StatusCode::BAD_REQUEST, "invalid depth"));
             }
             let shallow = depth == "0";
-            tokio::task::spawn_blocking(move || {
+            crate::blocking(move || {
                 if moving {
                     state.transfers.execute(
                         &state.roots,
@@ -480,9 +465,7 @@ async fn dispatch(
                     }
                 }
             })
-            .await
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "worker failed"))?
-            .map_err(error)?;
+            .await?;
             Ok(StatusCode::CREATED.into_response())
         }
         _ => Ok(StatusCode::METHOD_NOT_ALLOWED.into_response()),

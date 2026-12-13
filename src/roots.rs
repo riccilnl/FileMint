@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     io,
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock},
 };
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -24,6 +24,7 @@ pub struct RootInfo {
 type Entries = BTreeMap<String, (RootConfig, Arc<Store>)>;
 pub struct Roots {
     entries: RwLock<Entries>,
+    mutation: Mutex<()>,
     config: PathBuf,
     protected: PathBuf,
 }
@@ -101,14 +102,16 @@ impl Roots {
         }
         Ok(Self {
             entries: RwLock::new(entries),
+            mutation: Mutex::new(()),
             config: config.to_owned(),
             protected,
         })
     }
-    pub fn list_for(&self, who: &crate::meta::Identity) -> Vec<RootInfo> {
-        self.entries
+    pub fn list_for(&self, who: &crate::meta::Identity) -> io::Result<Vec<RootInfo>> {
+        Ok(self
+            .entries
             .read()
-            .unwrap()
+            .map_err(|_| io::Error::other("root lock"))?
             .values()
             .filter(|(r, _)| who.permits_config(r, false))
             .map(|(r, _)| RootInfo {
@@ -116,15 +119,16 @@ impl Roots {
                 label: r.label.clone(),
                 read_only: !who.permits_config(r, true),
             })
-            .collect()
+            .collect())
     }
-    pub fn configs(&self) -> Vec<RootConfig> {
-        self.entries
+    pub fn configs(&self) -> io::Result<Vec<RootConfig>> {
+        Ok(self
+            .entries
             .read()
-            .unwrap()
+            .map_err(|_| io::Error::other("root lock"))?
             .values()
             .map(|(r, _)| r.clone())
-            .collect()
+            .collect())
     }
     fn persist(&self, entries: &Entries) -> io::Result<()> {
         use std::{io::Write, os::unix::fs::OpenOptionsExt};
@@ -160,34 +164,48 @@ impl Roots {
         result
     }
     pub fn upsert(&self, item: RootConfig) -> io::Result<()> {
-        let mut entries = self
+        let _mutation = self
+            .mutation
+            .lock()
+            .map_err(|_| io::Error::other("root mutation lock"))?;
+        let mut next = self
             .entries
-            .write()
-            .map_err(|_| io::Error::other("root lock"))?;
-        if let Some((old, _)) = entries.get(&item.id) {
+            .read()
+            .map_err(|_| io::Error::other("root lock"))?
+            .clone();
+        if let Some((old, _)) = next.get(&item.id) {
             if old.path != item.path.canonicalize()? {
                 return Err(io::ErrorKind::AlreadyExists.into());
             }
         }
-        let item = normalize(item, &entries, &self.protected)?;
-        let mut next = entries.clone();
+        let item = normalize(item, &next, &self.protected)?;
         next.insert(item.0.id.clone(), item);
         self.persist(&next)?;
-        *entries = next;
+        *self
+            .entries
+            .write()
+            .map_err(|_| io::Error::other("root lock"))? = next;
         Ok(())
     }
     pub fn remove(&self, id: &str) -> io::Result<()> {
         if id == "local" {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let mut entries = self
+        let _mutation = self
+            .mutation
+            .lock()
+            .map_err(|_| io::Error::other("root mutation lock"))?;
+        let mut next = self
             .entries
-            .write()
-            .map_err(|_| io::Error::other("root lock"))?;
-        let mut next = entries.clone();
+            .read()
+            .map_err(|_| io::Error::other("root lock"))?
+            .clone();
         next.remove(id).ok_or(io::ErrorKind::NotFound)?;
         self.persist(&next)?;
-        *entries = next;
+        *self
+            .entries
+            .write()
+            .map_err(|_| io::Error::other("root lock"))? = next;
         Ok(())
     }
     fn resolve<T>(
@@ -295,8 +313,8 @@ mod tests {
                 read_only: false,
             }],
         };
-        assert_eq!(roots.list_for(&user).len(), 1);
-        assert!(roots.list_for(&user)[0].read_only);
+        assert_eq!(roots.list_for(&user).unwrap().len(), 1);
+        assert!(roots.list_for(&user).unwrap()[0].read_only);
         assert!(roots.get_for(&user, "local", false).is_err());
         assert!(roots.get_bound_for(&user, "extra", &extra, false).is_ok());
         assert!(roots.get_bound_for(&user, "extra", &extra, true).is_err());
@@ -305,6 +323,7 @@ mod tests {
             Roots::load(&local, &path)
                 .unwrap()
                 .list_for(&crate::meta::Identity::admin())
+                .unwrap()
                 .len(),
             2
         );
@@ -319,12 +338,13 @@ mod tests {
                 .is_err()
         );
         roots.remove("extra").unwrap();
-        assert!(roots.list_for(&user).is_empty());
+        assert!(roots.list_for(&user).unwrap().is_empty());
         assert!(roots.get_bound_for(&admin, "extra", &extra, false).is_err());
         assert_eq!(
             Roots::load(&local, &path)
                 .unwrap()
                 .list_for(&crate::meta::Identity::admin())
+                .unwrap()
                 .len(),
             1
         );

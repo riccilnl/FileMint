@@ -52,6 +52,7 @@ async fn authenticated_file_api() {
         update: Arc::new(update::Updater::new(base.clone(), base.clone())),
         shutdown: tokio::sync::watch::channel(false).0,
         upgrading: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        trial_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         dav: Arc::new(dav::Dav::new()),
     };
     let app = router(state);

@@ -388,7 +388,12 @@ impl Updater {
                         .is_some_and(|(_, body)| body.trim() == trial.version))
             })()
             .unwrap_or(false);
-            if ready && sha(&read_limited(&self.active(), MAX_BINARY)?) == trial.sha256 {
+            if ready {
+                // Verify the active file at the moment the candidate reports its version.
+                // A digest mismatch is a terminal failure, not a transient readiness delay.
+                if sha(&read_limited(&self.active(), MAX_BINARY)?) != trial.sha256 {
+                    return Err(other("candidate digest mismatch"));
+                }
                 remove(&self.trial())?;
                 eprintln!("FileMint update healthy: {}", trial.version);
                 return Ok(());

@@ -315,7 +315,7 @@ function setStatus(s){$("settings-status").textContent=s;}
 function settingsTab(id){const token=++settingsEpoch,box=$("settings-content");for(const b of document.querySelectorAll(".settings-tabs button"))b.setAttribute("aria-selected",String(b.id===id));box.replaceChildren(element("p","正在读取…"));setStatus("");return {token,box};}
 let settingsDisabled=[];
 function lockSettings(on){settingsBusy=on;if(on){settingsDisabled=[...document.querySelectorAll(".settings-tabs button,#settings-close,#settings-content button")].map(b=>[b,b.disabled]);for(const [b] of settingsDisabled)b.disabled=true;}else{for(const [b,was] of settingsDisabled)b.disabled=was;settingsDisabled=[];}}
-async function settingsWrite(token,fn,success){if(settingsBusy||!settingsOpen(token))return;lockSettings(true);setStatus("正在保存…");try{await fn();if(settingsOpen(token)){lockSettings(false);await success();}}catch(e){if(settingsOpen(token))setStatus(e.message);}finally{lockSettings(false);}}
+async function settingsWrite(token,fn,success){if(settingsBusy||!settingsOpen(token))return;lockSettings(true);setStatus("正在保存…");try{await fn();if(settingsOpen(token))await success();}catch(e){if(settingsOpen(token))setStatus(e.message);}finally{lockSettings(false);}}
 function formActions(form,cancel){const row=element("div",null,"dialog-actions"),submit=element("button","保存","primary");submit.type="submit";row.append(button("取消",cancel),submit);form.append(row);}
 async function rootsSettings(){const {token,box}=settingsTab("settings-roots");try{const data=await getJSON("/api/settings/roots");if(!settingsOpen(token))return;box.replaceChildren();
   const edit=(r=null)=>{if(!settingsOpen(token))return;const f=element("form",null,"settings-form");f.append(element("h3",r?"编辑位置":"添加位置"));
