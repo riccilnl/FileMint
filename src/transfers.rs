@@ -26,7 +26,6 @@ pub struct Transfers {
 impl Transfers {
     pub fn open(path: &Path) -> io::Result<Self> {
         let conn = crate::db::open(path)?;
-        conn.execute_batch("CREATE TABLE IF NOT EXISTS moves(id TEXT PRIMARY KEY,root TEXT NOT NULL,root_path TEXT NOT NULL,source TEXT NOT NULL,target_root TEXT NOT NULL,target TEXT NOT NULL);").map_err(db)?;
         Ok(Self {
             db: Mutex::new(conn),
             operation: Mutex::new(()),

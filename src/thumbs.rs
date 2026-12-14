@@ -17,20 +17,6 @@ const OUTPUT_MAX: u64 = 512 * 1024;
 const CACHE_MAX: u64 = 64 * 1024 * 1024;
 const CACHE_COUNT: usize = 512;
 
-pub fn format(path: &str) -> Option<ImageFormat> {
-    match Path::new(path)
-        .extension()?
-        .to_str()?
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "jpg" | "jpeg" => Some(ImageFormat::Jpeg),
-        "png" => Some(ImageFormat::Png),
-        "webp" => Some(ImageFormat::WebP),
-        "bmp" => Some(ImageFormat::Bmp),
-        _ => None,
-    }
-}
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "thumbnail unavailable")
 }
@@ -274,7 +260,15 @@ impl Thumbs {
         {
             let mut cache = self.cache.lock().map_err(|_| invalid())?;
             if let Cache::Pending(path) = &*cache {
-                *cache = Disk::open(path).map_or(Cache::Disabled, Cache::Ready);
+                *cache = match Disk::open(path) {
+                    Ok(disk) => Cache::Ready(disk),
+                    Err(e) => {
+                        eprintln!(
+                            "thumbnail disk cache unavailable; generating without cache: {e}"
+                        );
+                        Cache::Disabled
+                    }
+                };
             }
             if let Cache::Ready(disk) = &mut *cache
                 && let Some(data) = disk.get(&key)

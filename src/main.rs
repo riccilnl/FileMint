@@ -2,6 +2,7 @@ mod auth;
 mod dav;
 mod db;
 mod files;
+mod media;
 mod meta;
 mod roots;
 mod thumbs;
@@ -167,7 +168,7 @@ async fn whoami(
     Extension(who): Extension<meta::Identity>,
 ) -> Json<serde_json::Value> {
     Json(
-        serde_json::json!({"name":who.name,"admin":who.is_admin(),"sharing_enabled":state.meta.sharing_enabled()}),
+        serde_json::json!({"name":who.name,"admin":who.is_admin(),"sharing_enabled":state.meta.sharing_enabled(),"preview_mimes":media::preview_mimes(),"thumbnail_exts":media::thumbnail_exts()}),
     )
 }
 #[derive(serde::Serialize, Deserialize)]
@@ -638,30 +639,6 @@ fn range(value: &str, len: u64) -> Option<(u64, u64)> {
     };
     (start <= end && start < len).then_some((start, end))
 }
-fn preview_mime(path: &str) -> Option<&'static str> {
-    Some(
-        match path.rsplit('.').next()?.to_ascii_lowercase().as_str() {
-            "jpg" | "jpeg" => "image/jpeg",
-            "png" => "image/png",
-            "gif" => "image/gif",
-            "webp" => "image/webp",
-            "avif" => "image/avif",
-            "bmp" => "image/bmp",
-            "mp4" | "m4v" => "video/mp4",
-            "webm" => "video/webm",
-            "mp3" => "audio/mpeg",
-            "wav" => "audio/wav",
-            "ogg" => "audio/ogg",
-            "flac" => "audio/flac",
-            "pdf" => "application/pdf",
-            "txt" | "md" | "json" | "log" | "csv" | "toml" | "yaml" | "yml" | "rs" | "go"
-            | "py" | "js" | "ts" | "css" | "html" | "xml" | "sh" | "ini" => {
-                "text/plain; charset=utf-8"
-            }
-            _ => return None,
-        },
-    )
-}
 fn attachment(path: &str) -> String {
     let mut encoded = String::new();
     for b in path.rsplit('/').next().unwrap_or("download").bytes() {
@@ -679,15 +656,17 @@ async fn thumbnail(
     State(state): State<AppState>,
     Query(q): Query<FileQuery>,
 ) -> Result<Response, ApiError> {
-    let format = thumbs::format(&q.path)
+    let format = media::thumbnail_format(&q.path)
         .ok_or((StatusCode::UNSUPPORTED_MEDIA_TYPE, "thumbnail unavailable"))?;
     let store = access(&state, &who, &q.root, false)?;
-    let permit = state
-        .thumbs
-        .gate
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| (StatusCode::TOO_MANY_REQUESTS, "thumbnail busy"))?;
+    let Ok(permit) = state.thumbs.gate.clone().try_acquire_owned() else {
+        return Ok((
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, "1")],
+            "thumbnail busy",
+        )
+            .into_response());
+    };
     let data = blocking(move || {
         let _permit = permit;
         let (file, _) = store.open(&q.path)?;
@@ -710,7 +689,7 @@ async fn download(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let mime = if q.preview {
-        preview_mime(&q.path)
+        media::preview_mime(&q.path)
     } else {
         None
     };
@@ -1201,6 +1180,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .then(|| config_dir.join("thumbnail-cache-v1"));
     let updater = update::Updater::new(base, config);
     let trial_active = Arc::new(std::sync::atomic::AtomicBool::new(updater.is_trial()));
+    let database = hash_file.with_file_name("filemint.db");
+    db::migrate(&database)?;
     let state = AppState {
         origin,
         proxy_peer,
@@ -1213,13 +1194,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         thumbs: Arc::new(thumbs::Thumbs::new(cache)),
         roots: Arc::new(Roots::load(&root, &hash_file.with_file_name("roots.json"))?),
         auth: Arc::new(auth::Auth::new(&hash_file)?),
-        meta: Arc::new(meta::Meta::open(&hash_file.with_file_name("filemint.db"))?),
-        uploads: Arc::new(uploads::Uploads::open(
-            &hash_file.with_file_name("filemint.db"),
-        )?),
-        transfers: Arc::new(transfers::Transfers::open(
-            &hash_file.with_file_name("filemint.db"),
-        )?),
+        meta: Arc::new(meta::Meta::open(&database)?),
+        uploads: Arc::new(uploads::Uploads::open(&database)?),
+        transfers: Arc::new(transfers::Transfers::open(&database)?),
     };
     let pending = state.transfers.recover(&state.roots)?;
     if !pending.is_empty() {

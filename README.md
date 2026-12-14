@@ -6,8 +6,9 @@ A native Rust file manager with an embedded Web UI. Single static Linux x86-64 m
 
 - Multiple configured filesystem roots, read-only locations and per-account root grants.
 - Browsing, sorting, recursive name search, upload/download, batch rename/copy/move/delete, and cross-root transfers.
+- List and responsive thumbnail grid with remembered view, image navigation and zoom; lazy JPEG/PNG/WebP/BMP thumbnails, bounded private disk cache.
 - Media previews, UTF-8 text editing with revision conflicts, ZIP archives and extraction, persistent resumable upload.
-- Directory favorites, expiring revocable single-file shares, Basic-auth WebDAV.
+- Directory favorites, expiring revocable single-file shares with an administrator-controlled on/off switch, Basic-auth WebDAV.
 - Signed GitHub release staging and systemd-assisted upgrade recovery.
 
 ## Run
@@ -25,6 +26,8 @@ The administrator can add locations and accounts in Settings. Files stay in thei
 As an alternative to direct LAN mode, for a trusted internal HTTPS reverse proxy, set the exact HTTPS origin in `origin.txt`, the specific backend interface address in `proxy-bind.txt`, and the proxy's source IP in `proxy-peer.txt`, alongside the administrator hash. Keep the backend inaccessible to other peers. Configure TLS and access restrictions at the proxy; do not trust arbitrary forwarded headers.
 
 ## Build
+
+Rust 1.88 or newer is required.
 
 ```sh
 cargo test --locked

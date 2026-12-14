@@ -121,7 +121,7 @@ const assert = require("node:assert/strict");
   await page.locator("#settings-users").click();
   await b("添加账户").waitFor();
   await page.locator("#settings-update").click();
-  await page.getByText("FileMint 0.4.6",{exact:true}).waitFor();
+  await page.getByText("FileMint 0.4.7",{exact:true}).waitFor();
   await page.locator("#settings-close").click();
   // Real images, visible-grid requests, navigation, zoom, and shared selection.
   const pixels=await page.evaluate(()=>{const c=document.createElement("canvas");c.width=800;c.height=400;const ctx=c.getContext("2d");ctx.fillStyle="#4983a0";ctx.fillRect(0,0,800,400);return c.toDataURL("image/png").split(",")[1]});

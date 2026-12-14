@@ -40,6 +40,7 @@ async fn authenticated_file_api() {
     let root = base.join("files");
     std::fs::create_dir(&root).unwrap();
     let auth = Arc::new(auth::Auth::new(&base.join("test.hash")).unwrap());
+    crate::db::migrate(&base.join("meta.db")).unwrap();
     let state = AppState {
         roots: Arc::new(Roots::load(&root, &base.join("roots.json")).unwrap()),
         auth,
@@ -56,6 +57,7 @@ async fn authenticated_file_api() {
         dav: Arc::new(dav::Dav::new()),
         thumbs: Arc::new(thumbs::Thumbs::new(None)),
     };
+    let thumb_gate = state.thumbs.gate.clone();
     let app = router(state);
     let origin = "http://127.0.0.1:8788";
     let empty = || Body::empty();
@@ -103,6 +105,29 @@ async fn authenticated_file_api() {
         .next()
         .unwrap();
     let s = Some(cookie);
+    let whoami = call(&app, Method::GET, "/api/me", empty(), s, origin).await;
+    let capabilities: serde_json::Value = serde_json::from_slice(&whoami.2).unwrap();
+    assert_eq!(capabilities["preview_mimes"]["png"], "image/png");
+    assert!(
+        capabilities["thumbnail_exts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x == "png")
+    );
+    let permit = thumb_gate.try_acquire_owned().unwrap();
+    let busy = call(
+        &app,
+        Method::GET,
+        "/api/thumbnail?root=local&path=fixture.png",
+        empty(),
+        s,
+        origin,
+    )
+    .await;
+    assert_eq!(busy.0, 429);
+    assert_eq!(busy.1["retry-after"], "1");
+    drop(permit);
     // Thumbnail route must use the same root/session protections as download.
     image::RgbImage::from_pixel(800, 400, image::Rgb([80, 120, 40]))
         .save(root.join("fixture.png"))

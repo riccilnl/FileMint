@@ -178,8 +178,7 @@ const iconPaths={
   other:"M12 3l9 5v8l-9 5-9-5V8Z M3 8l9 5 9-5 M12 13v8"
 };
 function fileIcon(e){
-  const name=basename(e.name),dot=name.lastIndexOf(".");
-  const suffix=dot>0?name.slice(dot+1).toLowerCase():"";
+  const suffix=extension(e.name);
   const info=e.kind==="directory"?{type:"directory",label:"文件夹"}:e.kind==="symlink"?{type:"symlink",label:"符号链接"}:e.kind==="file"?(suffixTypes.get(suffix)||{type:"file",label:"文件"}):{type:"other",label:"其他"};
   const wrap=element("span",null,"file-icon icon-"+info.type);
   wrap.setAttribute("role","img");wrap.setAttribute("aria-label",info.label);wrap.title=info.label;wrap.dataset.fileType=info.type;
@@ -190,9 +189,8 @@ function fileIcon(e){
 let viewMode="list";
 try{if(localStorage.getItem("filemint-view")==="grid")viewMode="grid";}catch{}
 const extension=p=>{const name=basename(p),dot=name.lastIndexOf(".");return dot>0?name.slice(dot+1).toLowerCase():"";};
-const rasterExt=new Set(["jpg","jpeg","png","webp","bmp"]);
-const previewImageExt=new Set([...rasterExt,"gif","avif"]);
-const isPreviewImage=e=>e.kind==="file"&&previewImageExt.has(extension(e.full));
+const previewMime=p=>{const mime=me?.preview_mimes?.[extension(p)];return typeof mime==="string"?mime:"";};
+const isPreviewImage=e=>e.kind==="file"&&previewMime(e.full).startsWith("image/");
 let thumbnailView=null,thumbnailBusy=false;
 function releaseThumb(item){
   item.controller?.abort();item.controller=null;
@@ -227,10 +225,14 @@ async function pumpThumbnails(){
   try{
     const response=await fetch(item.url,{signal:controller.signal});
     if(response.status===429&&item.retries<4){
-      item.retries++;await new Promise(resolve=>setTimeout(resolve,250*item.retries));
-      if(thumbnailView===state&&item.visible&&!controller.signal.aborted)state.pending.add(item);
+      item.retries++;
+      const retryAfter=Number(response.headers.get("Retry-After"));
+      const delay=retryAfter>0?Math.min(5000,retryAfter*1000):250*item.retries;
+      await new Promise(resolve=>setTimeout(resolve,delay));
+      if(thumbnailView===state&&state.items.has(item.media)&&item.visible&&!controller.signal.aborted)state.pending.add(item);
       return;
     }
+    if(thumbnailView!==state||controller.signal.aborted||!state.items.has(item.media))return;
     if(!response.ok||response.headers.get("content-type")?.split(";")[0]!=="image/jpeg"){item.failed=true;return;}
     const blob=await response.blob();
     if(thumbnailView!==state||!item.visible||controller.signal.aborted)return;
@@ -241,15 +243,15 @@ async function pumpThumbnails(){
     if(item.controller===controller)item.controller=null;
     thumbnailBusy=false;
     // Visibility can change while a cancellation is being processed.
-    if(thumbnailView===state&&item.visible&&!item.objectUrl&&!item.failed&&controller.signal.aborted)state.pending.add(item);
+    if(thumbnailView===state&&state.items.has(item.media)&&item.visible&&!item.objectUrl&&!item.failed&&controller.signal.aborted)state.pending.add(item);
     pumpThumbnails();
   }
 }
 function tileMedia(e){
   const media=element("span",null,"tile-media"),icon=fileIcon(e);media.append(icon);
-  if(thumbnailView&&e.kind==="file"&&rasterExt.has(extension(e.full))&&(e.size==null||e.size<=24*1024*1024)){
+  if(thumbnailView&&e.kind==="file"&&me.thumbnail_exts?.includes(extension(e.full))&&(e.size==null||e.size<=24*1024*1024)){
     const img=element("img");img.alt="";img.hidden=true;img.decoding="async";media.append(img);
-    const item={img,icon,visible:false,failed:false,retries:0,controller:null,objectUrl:null,url:api("thumbnail",e.full,{root})};
+    const item={media,img,icon,visible:false,failed:false,retries:0,controller:null,objectUrl:null,url:api("thumbnail",e.full,{root})};
     img.onload=()=>{if(item.objectUrl&&item.visible){img.hidden=false;icon.hidden=true;}};
     img.onerror=()=>{if(item.objectUrl){item.failed=true;releaseThumb(item);}};
     thumbnailView.items.set(media,item);thumbnailView.observer.observe(media);
@@ -262,18 +264,47 @@ function setViewMode(mode){
   $("file-region").scrollTop=0;render();
 }
 $("view-list").onclick=()=>setViewMode("list");$("view-grid").onclick=()=>setViewMode("grid");
+let renderScope=null;
+function sameEntry(a,b){
+  return a===b||(a.etag!=null&&b.etag!=null&&a.etag===b.etag&&a.name===b.name&&a.kind===b.kind&&a.size===b.size&&a.modified===b.modified);
+}
+function removeRow(control){
+  const media=control.media,item=thumbnailView?.items.get(media);
+  if(item){
+    thumbnailView.observer.unobserve(media);thumbnailView.pending.delete(item);
+    thumbnailView.items.delete(media);item.visible=false;releaseThumb(item);
+  }
+  control.row.remove();
+}
 function render(){
-  closeFileMenu();clearThumbnailView();
-  const data=sortEntries(),tbody=$("entries"),grid=$("file-grid"),isGrid=viewMode==="grid";
-  $("file-table").hidden=isGrid;$("grid-head").hidden=!isGrid;$("file-grid").hidden=!isGrid;
+  closeFileMenu();
+  const data=sortEntries(),tbody=$("entries"),grid=$("file-grid"),isGrid=viewMode==="grid",container=isGrid?grid:tbody;
+  const scope=JSON.stringify([session,view,root,path,viewMode,ready,!!me]);
+  if(renderScope!==scope){
+    clearThumbnailView();tbody.replaceChildren();grid.replaceChildren();rowControls=new Map();lastLock=null;
+    renderScope=scope;
+    if(isGrid&&ready&&me)thumbnailView=newThumbnailView();
+  }
+  $("file-table").hidden=isGrid;$("grid-head").hidden=!isGrid;grid.hidden=!isGrid;
   $("view-list").setAttribute("aria-pressed",String(!isGrid));$("view-grid").setAttribute("aria-pressed",String(isGrid));
-  displayed=data;displayedByPath=new Map(data.map(e=>[e.full,e]));rowControls=new Map();lastLock=null;
-  const fragment=document.createDocumentFragment();$("clear-search").hidden=!searchResults&&!searching;
-  if(isGrid&&ready&&me)thumbnailView=newThumbnailView();
+  displayed=data;displayedByPath=new Map(data.map(e=>[e.full,e]));
+  $("clear-search").hidden=!searchResults&&!searching;
+  for(const [key,control] of rowControls){
+    const e=displayedByPath.get(key);
+    if(!e||!sameEntry(control.entry,e)){removeRow(control);rowControls.delete(key);}
+  }
+  let cursor=container.firstElementChild;
   for(const e of data){
+    const existing=rowControls.get(e.full);
+    if(existing){
+      existing.check.checked=selected.has(e.full);existing.row.classList.toggle("selected",existing.check.checked);
+      if(existing.row!==cursor)container.insertBefore(existing.row,cursor);
+      cursor=existing.row.nextElementSibling;
+      continue;
+    }
     const row=element(isGrid?"article":"tr",null,isGrid?"file-tile":null),check=element("input");check.type="checkbox";check.setAttribute("aria-label","选择 "+e.name);check.checked=selected.has(e.full);
     check.onchange=()=>{if(blocked())return;check.checked?selected.add(e.full):selected.delete(e.full);markSelected(e.full,check.checked);selection();};
-    let name=null;
+    let name=null,media=null;
     const openable=e.kind==="directory"||e.kind==="file";
     if(openable){name=button(isGrid?null:e.name,()=>{if(!blocked())e.kind==="directory"?load(e.full):preview(e);},isGrid?"tile-open":"name");name.title=e.full;}
     const trigger=button("⋯",()=>showFileMenu(e,trigger),"row-action");
@@ -283,7 +314,7 @@ function render(){
       const content=name||element("div",null,"tile-open");
       if(name)name.setAttribute("aria-label",e.name);
       const label=element("span",e.name,"tile-name");label.title=e.full;
-      content.append(tileMedia(e),label);
+      media=tileMedia(e);content.append(media,label);
       row.append(head,content,element("span",e.kind==="file"&&e.size!=null?size(e.size):e.kind==="directory"?"文件夹":"—","tile-size"));
     }else{
       row.insertCell().append(check);
@@ -294,9 +325,10 @@ function render(){
     }
     row.addEventListener("contextmenu",ev=>{if(blocked())return;ev.preventDefault();showFileMenu(e,trigger,ev.clientX,ev.clientY);});
     row.addEventListener("keydown",ev=>{if(ev.key==="ContextMenu"||(ev.shiftKey&&ev.key==="F10")){if(blocked())return;ev.preventDefault();showFileMenu(e,trigger);}});
-    rowControls.set(e.full,{row,check,name,trigger});row.classList.toggle("selected",check.checked);fragment.append(row);
+    const lock=blocked();check.disabled=lock;if(name)name.disabled=lock;trigger.disabled=lock;
+    rowControls.set(e.full,{row,check,name,trigger,entry:e,media});row.classList.toggle("selected",check.checked);
+    container.insertBefore(row,cursor);cursor=row.nextElementSibling;
   }
-  if(isGrid){tbody.replaceChildren();grid.replaceChildren(fragment);}else{grid.replaceChildren();tbody.replaceChildren(fragment);}
   emptyState(data);selection();
 }
 function cancelSearch(){searchRequest?.abort();searchRequest=null;searching=false;}
@@ -431,14 +463,14 @@ $("preview-dialog").addEventListener("keydown",e=>{
 async function preview(e){
   if(blocked()||$("preview-dialog").open)return;
   if(isPreviewImage(e)){openGallery(e);return;}
-  const c=context(),token=++previewEpoch,ext=e.full.split(".").pop().toLowerCase(),url=api("download",e.full,{root:c.root,preview:"true"}),body=$("preview-body");
+  const c=context(),token=++previewEpoch,mime=previewMime(e.full),url=api("download",e.full,{root:c.root,preview:"true"}),body=$("preview-body");
   editor=null;$("preview-title").textContent=e.name;body.replaceChildren();$("preview-dialog").showModal();
   const download=element("a","下载原文件");download.href=api("download",e.full,{root:c.root});
   const tools=element("div",null,"preview-tools");tools.append(download);body.append(tools);
-  if(ext==="pdf"){const a=element("a","打开 PDF");a.href=url;a.target="_blank";a.rel="noopener";tools.append(a);}
-  else if(["mp4","m4v","webm","mp3","wav","ogg","flac"].includes(ext)){
-    const tag=["mp4","m4v","webm"].includes(ext)?"video":["mp3","wav","ogg","flac"].includes(ext)?"audio":"img",el=element(tag);el.src=url;if(tag!=="img")el.controls=true;else el.alt=e.name;el.onerror=()=>{if(token===previewEpoch)body.append(element("p","无法加载预览，请下载原文件。"));};body.append(el);
-  }else if(["txt","md","json","log","csv","toml","yaml","yml","rs","go","py","js","ts","css","html","xml","sh","ini"].includes(ext)){
+  if(mime==="application/pdf"){const a=element("a","打开 PDF");a.href=url;a.target="_blank";a.rel="noopener";tools.append(a);}
+  else if(mime.startsWith("video/")||mime.startsWith("audio/")){
+    const tag=mime.startsWith("video/")?"video":"audio",el=element(tag);el.src=url;el.controls=true;el.onerror=()=>{if(token===previewEpoch)body.append(element("p","无法加载预览，请下载原文件。"));};body.append(el);
+  }else if(mime.startsWith("text/plain")){
     if(!currentRoot()?.read_only)tools.append(button("编辑",()=>editText(e,c,token),"primary"));
     const pre=element("pre","读取中…");body.append(pre);try{const r=await fetch(url,{headers:{Range:"bytes=0-262143"}});if(token!==previewEpoch||!$("preview-dialog").open)return;if(r.status===416)pre.textContent="";else if(!r.ok)throw responseError(r);else{pre.textContent=await r.text();if(r.status===206&&token===previewEpoch&&!editor)body.append(element("p","仅预览文件前 256 KiB。"));}}catch(err){pre.textContent=err.message;}
   }else body.append(element("p","暂不支持此格式的预览。"));

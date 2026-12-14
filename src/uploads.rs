@@ -39,31 +39,7 @@ pub struct Uploads {
 }
 impl Uploads {
     pub fn open(path: &Path) -> io::Result<Self> {
-        let mut db = crate::db::open(path)?;
-        let tx = db.transaction().map_err(db_error)?;
-        tx.execute_batch("CREATE TABLE IF NOT EXISTS resumable(id TEXT PRIMARY KEY,owner TEXT NOT NULL,root TEXT NOT NULL,root_path TEXT NOT NULL,path TEXT NOT NULL,total INTEGER NOT NULL,tag TEXT NOT NULL,identity TEXT NOT NULL,done INTEGER NOT NULL DEFAULT 0);").map_err(db_error)?;
-        let has_timestamp: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('resumable') WHERE name='completed_at')",
-            [], |r| r.get(0)).map_err(db_error)?;
-        if !has_timestamp {
-            tx.execute_batch("ALTER TABLE resumable ADD COLUMN completed_at INTEGER;")
-                .map_err(db_error)?;
-        }
-        tx.execute(
-            "UPDATE resumable SET completed_at=?1 WHERE done=1 AND completed_at IS NULL",
-            [now()],
-        )
-        .map_err(db_error)?;
-        tx.execute_batch("CREATE INDEX IF NOT EXISTS resumable_owner_pending ON resumable(owner,root,root_path,path) WHERE done=0;
-CREATE INDEX IF NOT EXISTS resumable_completed_at ON resumable(completed_at) WHERE done=1;").map_err(db_error)?;
-        let version: u32 = tx
-            .pragma_query_value(None, "user_version", |r| r.get(0))
-            .map_err(db_error)?;
-        if version < 2 {
-            tx.pragma_update(None, "user_version", 2)
-                .map_err(db_error)?;
-        }
-        tx.commit().map_err(db_error)?;
+        let db = crate::db::open(path)?;
         Ok(Self {
             db: Mutex::new(db),
             operation: Mutex::new(()),
@@ -283,6 +259,7 @@ INSERT INTO resumable VALUES('old','admin','local','/fixture','old',1,'tag','ide
 INSERT INTO resumable VALUES('active','admin','local','/fixture','active',1,'tag','identity',0);
 INSERT INTO resumable VALUES('recent','admin','local','/fixture','recent',1,'tag','identity',1);").unwrap();
         drop(old);
+        crate::db::migrate(&path).unwrap();
         let u = Uploads::open(&path).unwrap();
         assert_eq!(u.prune_completed().unwrap(), 0);
         u.journal()

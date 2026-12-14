@@ -92,20 +92,6 @@ pub struct Meta {
 impl Meta {
     pub fn open(path: &Path) -> io::Result<Self> {
         let db = crate::db::open(path)?;
-        db.execute_batch("
-CREATE TABLE IF NOT EXISTS users(name TEXT PRIMARY KEY,hash TEXT NOT NULL,grants TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS favorites(owner TEXT NOT NULL,root TEXT NOT NULL,path TEXT NOT NULL,PRIMARY KEY(owner,root,path));
-CREATE TABLE IF NOT EXISTS shares(id TEXT PRIMARY KEY,owner TEXT NOT NULL,root TEXT NOT NULL,root_path TEXT NOT NULL,path TEXT NOT NULL,file_id TEXT NOT NULL,expires INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS feature_flags(name TEXT PRIMARY KEY,enabled INTEGER NOT NULL CHECK(enabled IN (0,1)));
-INSERT OR IGNORE INTO feature_flags VALUES('sharing',1);
-").map_err(db_error)?;
-        let version: u32 = db
-            .pragma_query_value(None, "user_version", |r| r.get(0))
-            .map_err(db_error)?;
-        if version == 0 {
-            db.pragma_update(None, "user_version", 1)
-                .map_err(db_error)?;
-        }
         let sharing = db
             .query_row(
                 "SELECT enabled FROM feature_flags WHERE name='sharing'",
@@ -411,6 +397,7 @@ mod tests {
             }
         }
         let _guard = Cleanup(path.clone());
+        crate::db::migrate(&path).unwrap();
         let m = Meta::open(&path).unwrap();
         {
             let db = m.db().unwrap();
@@ -424,6 +411,7 @@ mod tests {
             }
         }
         drop(m);
+        crate::db::migrate(&path).unwrap();
         let m = Meta::open(&path).unwrap();
         assert_eq!(
             m.db()
